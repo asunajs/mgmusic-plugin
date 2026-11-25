@@ -54,15 +54,17 @@ if [ ! -d "$DEST" ]; then
 fi
 
 echo "→ 装到 $DEST"
-cp "dist/panel-llrt/$NAME.js" "$DEST/$NAME.js"
-cp "dist/panel-llrt/$NAME.panel.json" "$DEST/$NAME.panel.json"
-rm -rf "${DEST:?}/$NAME.webui"
-cp -R "dist/panel-llrt/$NAME.webui" "$DEST/$NAME.webui"
+# 收拢形状（第 269 轮）：一个插件一个目录，主文件 / 清单 / 界面都放进去
+mkdir -p "${DEST:?}/$NAME"
+cp "dist/panel-llrt/$NAME.js" "$DEST/$NAME/$NAME.js"
+cp "dist/panel-llrt/$NAME.panel.json" "$DEST/$NAME/$NAME.panel.json"
+rm -rf "${DEST:?}/$NAME/$NAME.webui"
+cp -R "dist/panel-llrt/$NAME.webui" "$DEST/$NAME/$NAME.webui"
 
-cmp "dist/panel-llrt/$NAME.js" "$DEST/$NAME.js"
-cmp "dist/panel-llrt/$NAME.panel.json" "$DEST/$NAME.panel.json"
+cmp "dist/panel-llrt/$NAME.js" "$DEST/$NAME/$NAME.js"
+cmp "dist/panel-llrt/$NAME.panel.json" "$DEST/$NAME/$NAME.panel.json"
 for f in index.html style.css app.js boot.js; do
-  cmp "dist/panel-llrt/$NAME.webui/$f" "$DEST/$NAME.webui/$f"
+  cmp "dist/panel-llrt/$NAME.webui/$f" "$DEST/$NAME/$NAME.webui/$f"
 done
 echo "✅ 6 个文件逐个 cmp 一致"
 
