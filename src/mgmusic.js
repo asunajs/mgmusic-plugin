@@ -34,6 +34,14 @@ function warn(msg) { emitLog('warn', msg); }
 function error(msg) { emitLog('error', msg); }
 function success(msg) { emitLog('info', msg); }
 function fail(msg) { emitLog('error', msg); }
+// 自动换票属于内部机制，正常时用户不该看到；宿主没有 debug 就丢弃，不降级到 info。
+function debug(msg) {
+    if (typeof host.debug !== 'function') return;
+    try {
+        void Promise.resolve(host.debug(String(msg))).catch(function () {});
+    } catch (e) {
+    }
+}
 
 // 同步 SQL 占住插件引擎线程，以保持原同步步骤机语义；配置读写保持同步。
 const ST_LOGIN_PENDING = 'mgmusic.login_pending';
@@ -1199,7 +1207,7 @@ function relinkIfLinked(cfg, dev, index, attempt, fn) {
     }
     attempt.relinked = true;
     saveConfig(cfg);
-    info('[' + deviceLabel(dev, index) + '] 用云盘最新凭据重换票成功（uid '
+    debug('[' + deviceLabel(dev, index) + '] 用云盘最新凭据重换票成功（uid '
         + mask(String(dev.uid || ''), 6, 4) + '），重试一次');
     return fn();
 }
@@ -1209,7 +1217,8 @@ function ensureIdentity(cfg, dev, index) {
     try {
         return assertIdentity(dev, cfg);
     } catch (e) {
-        if (!dev || dev.source !== 'mcloud-auth') throw e;
+        // 只有明确的认证失败才重换票；网络/解析错误换票修不好。
+        if (!dev || dev.source !== 'mcloud-auth' || !isAuthFailure(e)) throw e;
         try {
             relinkDevice(cfg, dev);
         } catch (e2) {
@@ -1217,16 +1226,24 @@ function ensureIdentity(cfg, dev, index) {
             throw e;
         }
         saveConfig(cfg);
-        info('[' + deviceLabel(dev, index) + '] 身份校验失败，已用云盘最新凭据重换票，重试一次');
+        debug('[' + deviceLabel(dev, index) + '] 身份校验失败，已用云盘最新凭据重换票，重试一次');
         return assertIdentity(dev, cfg);
     }
 }
 
-// 同步步骤机的自救包装：仅联动账号重换票并重试一次；仍失败时抛原错误。
+// 上游明确表示「这张票不认了」的判据。只有命中才换票：超时、非 JSON、403 风控
+// 换票修不好，换一次就白耗云盘额度。
+function isAuthFailure(e) {
+    const m = e && e.message ? String(e.message) : String(e);
+    return /未登录|登录已失效|登录状态已过期|token.{0,6}(失效|过期|无效)|请重新登录|05050009|90001/.test(m);
+}
+
+// 同步步骤机的自救包装：仅联动账号在**明确认证失败**时重换票并重试一次；其余异常原样抛。
 function withRelinkSync(cfg, dev, index, fn) {
     try {
         return fn();
     } catch (e) {
+        if (!isAuthFailure(e)) throw e;
         const again = relinkIfLinked(cfg, dev, index, { relinked: false }, fn);
         if (again !== null && again !== undefined) return again;
         throw e;
