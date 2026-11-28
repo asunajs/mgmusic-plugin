@@ -1,12 +1,7 @@
 #!/usr/bin/env node
-// 从咪咕 macOS/iPad App 的偏好设置里同步当前登录账号到插件数据根。
-//
-// 用法：
-//   node scripts/sync-macos-account.mjs
-//   node scripts/sync-macos-account.mjs /path/to/app-account.json
-//
-// 只写 uid / msisdn（以及已有文件里的 deviceid），不写 passId/token。
-// 生成后 mgmusic 会在 status/run 时自动导入，不需要再手动填凭据。
+// 从本机咪咕 App 偏好设置同步 uid/msisdn 与已有 deviceid 到 app-account.json。
+// 不写 passId/token。当前插件不再自动导入该文件；此脚本仅用于旧版或外部工具。
+// 用法：node scripts/sync-macos-account.mjs [输出路径]
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -77,7 +72,7 @@ let deviceid = '';
 try {
   const old = JSON.parse(fs.readFileSync(out, 'utf8'));
   deviceid = String(old.deviceid || '');
-} catch (e) { /* 首次没有旧文件 */ }
+} catch (e) {  }
 fs.mkdirSync(path.dirname(out), { recursive: true });
 fs.writeFileSync(out, JSON.stringify({ uid, msisdn, deviceid }, null, 2) + '\n', { mode: 0o600 });
 console.log('已写入 ' + out);

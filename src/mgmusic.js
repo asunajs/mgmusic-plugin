@@ -1,94 +1,32 @@
-// plugins/mgmusic.js —— 咪咕音乐金币中心（新面板 0.4.x / LLRT 运行时）
+// 咪咕音乐金币中心 LLRT 插件。
 //
-// 这份是**老面板 0.3.x（QuickJS）插件 v0.3.4 的移植版**。
-// 业务逻辑（协议、签名 mgSign、ce、证书、评论、窗口任务、幂等）**一行都没动**，
-// 只做运行环境适配 —— 字节级协议是上一轮实测出来的，改它没有意义。
-//   · 老文件：cmusic-others/mgmusic-plugin/mgmusic.js（v0.3.4，2131 行）
-//   · 现在只依赖 ECMAScript + `panel:host`（既没有 `host-api`，也没有 `node:fs`）
+// 用户配置唯一来源：<PANEL_DATA_DIR>/plugin-data/mgmusic/config.json（UTF-8、0600）。
+// loadConfig() 每次重读；面板表单与 WebUI 共用该文件。state 只保存登录中间态和迁移数据。
 //
-// 从 v0.3.4 迁过来改了哪些**契约**（只列环境层）：
-//   1. `import {...} from 'host-api'` → `import host from 'panel:host'`。新的注册类 op
-//      全是 async（要 await）；同步步骤机那几处用 `*_sync` 同步版，代码结构没变。
-//      日志级别：success → info、fail → error（0.4.x 只有 log/info/warn/error）。
-//   2. **存储（0.7.0 起只有一份用户配置）**：老版把 config.json / login-pending.json 写在
-//      cwd 相对路径上；新面板**不给插件设 cwd**，所以两者都有落点问题。现在的分工是：
-//        用户配置  → `<PANEL_DATA_DIR>/plugin-data/mgmusic/config.json`（**唯一真值**，UTF-8 + 0600）
-//        运行期数据 → 宿主 sqlite 的 `state` 表：`mgmusic.login_pending`（登录中间态）等
-//      表在模块加载期自己建（新面板不预建，CREATE TABLE IF NOT EXISTS 幂等）。
-//   3. **面板表单与插件 WebUI 写的是同一个文件**：面板走 `PUT /api/plugins/mgmusic/config`
-//      （原子写 + 0600 + 重载插件），插件 WebUI 走 `POST /plugins/mgmusic/api/config`
-//      （同样是原子写，但不重载）。`loadConfig()` **每次都重新读文件**，所以两边谁写都立刻生效，
-//      不存在"内存里还是旧值"。0.4.x～0.6.x 那套「面板 config.json 只播种一次、真值在 state 表」
-//      的双轨制已经删掉（见下方「迁移」）。
-//   4. **10 条老路由 → 一个 `host.register_web` 分发器**（按 `evt.rel` + `evt.method`）。
-//      URL（`/plugins/mgmusic/api/*`）与 JSON 载荷形状**保持老面板原样**，前端不用改。
-//      注意 WebUI 请求和 cron 共用同一个 busy 锁、插件侧预算是 30s：界面上的「立即跑一次」
-//      该打面板任务接口 `POST /api/tasks/mgmusic/daily/run`，别打本插件的 `/run`（只作兼容保留）。
-//   5. **任务只有一条**：`register_cron('daily', '0 5 0,12,22 * * *', 120000)`（6 段带秒）
-//      + 同名的 `register_handler('daily', …)`（新面板的 cron 只登记调度、不绑函数）。
-//      老版的 sign / comment / report 三个 handler **不注册成任务**了 —— 它们在任务页会变成
-//      三行多余的手动任务；现在只走 HTTP 路由（界面按钮打 /plugins/mgmusic/api/{sign,comment,report}）。
-//      **不写任务摘要**（不调 `host.set_job_summary`）：任务行只该有名字/计划/预算/状态，
-//      每次跑出来的一串数字属于「运行记录」和日志 —— 写进任务行看着就像漏出来的日志
-//      （用户 2026-11-13 指出）。老版塞在 `register_cron` opts 里的 summary 也就此丢掉。
-//   6. **nav**：`register_nav` → `await host.sidebar({ title: '咪咕音乐', order: 80 })`；
-//      `worker_hint('exclusive')` 删掉（新面板一插件一 runtime）。
-//   7. **定时器**：新面板 `setInterval` 直接抛错、`setTimeout` 上限 5000ms。老代码只用
-//      setTimeout 做任务间隔（默认 1–3s），保留；配置里写 >5s 的间隔按 5s 等（唯一一处
-//      时间上的收敛，见 taskPause）。要长等请用 `await host.sleep(ms)`。
+// 迁移契约：旧 state 的 mgmusic.config 与文件合并，state 优先、devices 去重；
+// 先备份再原子写，旧配置存入 mgmusic.config.legacy，migration_v1 保证幂等。
+// 坏 JSON 留档；文件 schema 更新时只读，防止旧插件覆盖；迁移失败不阻断加载。
 //
-// ── 存储（接手的人看这几句就够）
-//   · **用户配置只有一份**：`<PANEL_DATA_DIR>/plugin-data/mgmusic/config.json`
-//     （顶层带 `schema_version`；账号 devices / topup_min / cert / tls / comment / task_interval … 全在里面）。
-//     面板「插件 → 配置」表单、插件自己的 WebUI 都读写它；`loadConfig()` 每次重新读文件。
-//   · **state 表只放运行期数据**：
-//       `mgmusic.login_pending`   ← 短信登录中间态（成功后删一次）
-//       `mgmusic.migration_v1`    ← 一次性迁移标记（不参与日常读写）
-//       `mgmusic.config.legacy`   ← 迁移前那份 state 配置的只读备份（插件不读，留给人回滚）
-//     表由本文件在**加载期**自己建（`CREATE TABLE IF NOT EXISTS state`，幂等；mcloud 也是插件建的）。
-//   · **迁移**（0.6.x → 0.7.0，加载期只跑一次）：旧 state 的 `mgmusic.config` 与磁盘上的
-//     config.json 合并成上面那一份文件（state 优先、文件补缺、devices 按 ce/uid+msisdn 去重）、
-//     先备份再原子写 0600，然后删掉旧的 state 键并打 `migration_v1` 标记。幂等。
-//     老的双轨标记 `mgmusic.seed_marker` 在这次迁移里删除。
-//     **用户侧零动作**：换上新版本、插件加载时自己跑完（不需要 cp / 删 state 键 / 讲次序）。
-//     兜底：坏 JSON 原样改名 `config.json.bad-<ts>` 留档；文件 schema 比插件新时按只读使用、
-//     不改写（防旧版覆盖新版）；写失败只 warn、下次加载重试。
+// WebUI 与 cron 共用 busy 锁。daily 预算 120 秒，WebUI 请求预算 30 秒；
+// 「立即跑一次」必须走面板任务接口，插件 /run 仅保留兼容。
 //
-// 任务：
-//   daily  —— 00:05 / 12:05 / 22:05：login-access + qsq + zyd-sign + 窗口打卡
-//             + 听歌补报到 topup_min + 领取已达档位
-//   report —— 手动/面板建任务：补报一次 song-duration 并领奖
-//
-// 说明：
-//   · 协议结论基于 2026-10-15 静态 + 2026-11-05 H5 抓包实测
-//   · songTime 按 ce 记账；上报/领奖必须同一 ce
-//   · 所有接口幂等；重复 report 无副作用
-//   · 咪咕接口对 Accept-Encoding 敏感，统一 identity，避免 gzip 无法解
+// 协议约束：songTime 按 ce 记账，上报与领奖使用同一 ce；请求统一 Accept-Encoding: identity。
 import host from 'panel:host';
-// ⚠ 这组是**唯一**的 node 依赖（0.4.x 的 LLRT 内置模块，无沙箱）：
-//   · 配置文件的读写（唯一真值，见「配置文件」那一节）
-//   · 只读云盘插件的账号表 —— 见「移动云盘联动」那一节
-//   注意 LLRT 的 `node:fs`：**没有 copyFileSync / unlinkSync**，`existsSync` 也不可靠 ——
-//   所以备份用「读出来再写」、判定用 statSync + try/catch（2026-11-19 在实例上逐项验过）。
+// LLRT node:fs 不支持 copyFileSync/unlinkSync，existsSync 不可靠；备份用读后写，存在性用 statSync + try/catch。
 import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 const VERSION = '0.8.1';
 const PLUGIN = 'mgmusic';
-const API = '/plugins/mgmusic/api'; // 老面板用它拼 register_route；0.4.x 由 evt.rel 分发，这里只作说明
-const RUN_BUDGET_MS = 100000; // 面板 cron 预算 120s，内部留 20s 收尾
+const API = '/plugins/mgmusic/api';
+const RUN_BUDGET_MS = 100000; // cron 预算 120 秒，内部预留 20 秒收尾。
 
-// ──────────────────────────────────────────────────────────── 日志
-//
-// 老 host-api 是同步的具名导入（info/success/fail/warn/error）；新面板只有
-// log/info/warn/error 四级、而且返回 Promise。这一层垫片让下面几百处调用原样不动。
-// success / fail 在 0.4.x 没有对应级别，按契约映射成 info / error。
+// 日志 op 异步返回 Promise；success/fail 分别映射为 info/error，保持调用方语义。
 function emitLog(level, msg) {
     try {
-        // 日志失败不该让业务失败，挂掉的 promise 也不该变成 unhandled rejection。
+        // 日志失败不改变业务结果；吞掉拒绝避免未处理 rejection。
         void Promise.resolve(host[level](String(msg))).catch(function () {});
     } catch (e) {
-        /* 忽略 */
     }
 }
 function info(msg) { emitLog('info', msg); }
@@ -97,24 +35,14 @@ function error(msg) { emitLog('error', msg); }
 function success(msg) { emitLog('info', msg); }
 function fail(msg) { emitLog('error', msg); }
 
-// ──────────────────────────────────────────────────────────── 状态存储（state 表）
-//
-// 参数是 JS 数组，返回 {rows, truncated?}。同步版占住本插件的引擎线程 —— 正是老代码要的
-// 「同步步骤机」语义，所以 loadConfig / saveConfig 保持同步、返回形状不变。
-//
-// ⚠ **这里不再放用户配置**（0.7.0 起）：配置只有一份文件（见「配置文件」一节）。
+// 同步 SQL 占住插件引擎线程，以保持原同步步骤机语义；配置读写保持同步。
 const ST_LOGIN_PENDING = 'mgmusic.login_pending';
-/** 一次性迁移标记（0.6.x → 0.7.0）。只回答「迁移做过没有」，不参与日常读写。值是 JSON 摘要。 */
 const ST_MIGRATION = 'mgmusic.migration_v1';
-/** 迁移前 state 里那份配置的**只读备份**（插件不读它，留给人回滚/排查）。 */
 const ST_LEGACY_CONFIG = 'mgmusic.config.legacy';
-/** 迁移前的那份 state 配置本体（迁移完就删，所以只用在这一处）。 */
 const ST_LEGACY_STATE_CONFIG = 'mgmusic.config';
-/** 老的双轨标记（「播种做过没有」）。0.7.0 的迁移会把它删掉。 */
 const ST_SEED_MARK_OLD = 'mgmusic.seed_marker';
 
-// 新面板不预建 state（mcloud 也是插件自己建的）。加载期建一次，幂等。
-// updated_at 是 TEXT：写 `String(Date.now())`，和 mcloud 一致。
+// state 表由插件加载时幂等创建，面板不预建。
 host.sqlite_exec_sync(
     'CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)',
     [],
@@ -150,10 +78,7 @@ const UA = 'Mozilla/5.0 (iPad; CPU OS 18_7 like Mac OS X) AppleWebKit/605.1.15 '
 const PASSPORT = 'https://passport.migu.cn';
 const LOGIN_PAGE = 'https://passport.migu.cn/login?sourceid=100001&apptype=0&authType=MiguPassport&display=web&logintype=1';
 
-// 移动云盘 auth → 咪咕登录：
-//   1) 云盘统一认证按 toSourceId=012008 换一张临时票据；
-//   2) 咪咕移动 SDK 的 CMCC 登录就是 getYDRZToken(sourceId=012008) 后加 "ANDT" 前缀；
-//   3) 再把 ANDT 票据交给咪咕 H5 换 pacmtoken/uid。
+// 云盘 auth 换票契约：先以 toSourceId=012008 取临时票，再加 ANDT 前缀调咪咕 token-validate 换 userId。
 const MCLOUD_SPEC_URL = 'https://user-njs.yun.139.com/user/querySpecTokenV2';
 const MCLOUD_SPEC_SOURCE = '012008';
 const MCLOUD_UA = 'MCloudApp/4.2.1 (Macintosh; macOS)';
@@ -166,30 +91,24 @@ const SD_PATH = '/act-message/report/song-duration/v1';
 const SD_UA = 'Mozilla/5.0 (Linux; U; Android 16; zh-cn; M2102K1C Build/SKQ1.211006.001) AppleWebKit/537.36 '
     + '(KHTML, like Gecko) Version/4.0 Chrome/148.0.7778.215 Mobile Safari/537.36';
 
-// ce / song-duration body 共用的加法 Vigenère key（16 字节 ASCII）
+// ce 与 song-duration 共用 16 字节 ASCII 加法 Vigenère key。
 const MG_KEY = 'ccTWaprX2aWmTIgA';
 
-// 签名只追加证书 hex 字符串的前 32 个 ASCII 字符。
-// 这里只嵌这 32 个字符；要换证书时在配置里填完整 cert 即可覆盖。
+// mgSign 只追加 cert hex 前 32 个 ASCII 字符；配置 cert 可覆盖内置前缀。
 const DEFAULT_CERT_PREFIX = '308202333082019ca00302010202044d';
 
-// 任务窗口（小时，左闭右开）；null = 全天可报
+// 任务窗口单位为小时，左闭右开；null 表示全天。
 const REPORT_TASKS = [
     ['qsq', '每日浏览社区频道', 8, null],
-    // 2026-11-17：'zyd-sign'（前往中国移动APP）、'noon-check'（每日饭点打卡）、
-    // 'night-check'（每日晚安打卡）上游都已经没有这三个任务了，上报一律回 200013「暂无法参与」，
-    // 于是每天把整条 daily 判成失败并推一条失败通知。用户确认「这些任务不存在」，全部去掉，
-    // 只留真能上报成功的「每日浏览社区频道」。
+// 上游已移除 zyd-sign、noon-check、night-check；这些任务统一返回 200013，继续上报会误判 daily 失败。
 ];
 
-// 「每日评论任意歌曲」任务 id；评论是 App 侧评论事件记账，不走 task-report。
+// 评论任务由 App 评论事件记账，不走 task-report。
 const COMMENT_TASK_ID = 'c840d039adfd4c04920d92c04120baa8';
 
 const DEFAULTS = {
     devices: [],
-    // 云盘联动里**被禁用**的账号（云盘账号 id 或手机号）。
-    // 语义只有一条：**跳过该账号从 mcloud 联动**（不建、不更新、不重换票）；
-    // 已经存在的咪咕账号原样保留照旧跑 —— 禁用不是删除（用户口径 2026-11-17）。
+// link_disabled 仅跳过云盘联动：不新建、更新或重换票；已有咪咕账号保留。禁用不等同删除。
     link_disabled: [],
     topup_min: 30,
     report_ms: 60000,
@@ -199,7 +118,7 @@ const DEFAULTS = {
         max_ms: 3000,
     },
     cert: '',
-    tls: '', // '' = 默认 rustls；'native' = 平台 TLS（老网关用）
+    tls: '', // 空串使用 rustls；'native' 使用平台 TLS。
     comment: {
         enabled: true,
         song_id: '600929000006498997',
@@ -210,7 +129,7 @@ const DEFAULTS = {
         log_id: '',
         fk_token: '',
         source: 'app',
-        mode: 'android', // android = Android V005 头（实测可评论）；ios = iOS 头；h5 = H5 头
+        mode: 'android', // android 使用 Android V005 评论头；ios 使用 iOS 头；h5 使用 H5 头。
         path: '/user/api/comment/add/v2.0',
         body: null,
         extra: {},
@@ -219,9 +138,8 @@ const DEFAULTS = {
 
 const HEX = '0123456789abcdef';
 
-// ──────────────────────────────────────────────────────────── 字节 / 编码
 
-/** 字符串 → UTF-8 字节。QuickJS 没有 TextEncoder，这里按码点手写。 */
+// LLRT 无 TextEncoder；按 Unicode 码点编码为 UTF-8。
 function utf8(s) {
     const out = [];
     for (let i = 0; i < s.length; i += 1) {
@@ -260,7 +178,7 @@ function toHexUpper(bytes) {
     return s.toUpperCase();
 }
 
-/** 加法 Vigenère（字节 + key[i%16]），输出大写 hex；ce 与 song-duration body 共用。 */
+// 加法 Vigenère：字节加 key[i % 16] 后输出大写 hex；ce 与 song-duration 共用。
 function vigenereHex(text, key) {
     const b = utf8(text);
     const k = utf8(key);
@@ -277,12 +195,11 @@ function mgEncode(text) {
 }
 
 function makeCe(uid, msisdn, deviceId) {
-    // 2026-11-05 实测 H5 ce 明文：deviceId → uid → msisdn，没有 ip。
+    // H5 ce 明文顺序为 deviceId → uid → msisdn，不含 ip。
     const pt = 'deviceId=' + deviceId + '&uid=' + uid + '&msisdn=' + msisdn;
     return vigenereHex(pt, MG_KEY);
 }
 
-// ──────────────────────────────────────────────────────────── MD5 变体
 
 const MD5_S = [
     7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
@@ -299,7 +216,7 @@ const MD5_K = (() => {
     return k;
 })();
 
-// 注意：这是本 so 的特征 —— 标准 MD5 IV 的 B/D 互换了
+// MD5 变体交换标准 IV 的 B/D；不能替换为标准 MD5。
 const MD5_IV = [0x67452301, 0x10325476, 0x98badcfe, 0xefcdab89];
 
 function rotl(x, n) {
@@ -360,11 +277,10 @@ function whiten(bytes, s) {
 }
 
 /**
- * 签名流程：start(cert) → append(each) → end()。
- *
- * 数据 = 所有 append + cert 前 32 个 ASCII 字符；
- * 每个 64B 块先做 s=(s+2b+1)&0xff 的链式白化，再走 MD5 压缩；
- * 尾巴补 0x80 + 0 到 64B，**不写 64 位长度字段**；尾巴为空则连 0x80 都不补。
+ * mgSign 契约：start(cert) → append(...) → end()。
+ * 输入为各 append 字节与 cert 前 32 个 ASCII 字符。
+ * 每个 64 字节块先执行 (s + 2b + 1) & 0xff 链式白化，再做 MD5 压缩。
+ * 填充 0x80 与 0，不写 64 位长度；尾部为空时不补 0x80。
  */
 function mgSign(appends, cert) {
     const certPrefix = (cert && cert.length >= 32 ? cert : DEFAULT_CERT_PREFIX).slice(0, 32);
@@ -396,7 +312,7 @@ function mgSign(appends, cert) {
         state = md5Block(state, last);
     }
 
-    // 16 字节 state 按小端逐 word 转 hex
+    // 16 字节 state 按小端每 4 字节转 hex。
     let out = '';
     for (let i = 0; i < 4; i += 1) {
         const v = state[i];
@@ -408,7 +324,6 @@ function mgSign(appends, cert) {
     return out.toUpperCase();
 }
 
-// ──────────────────────────────────────────────────────────── 工具
 
 function clampInt(v, min, max, def) {
     const n = Number(v);
@@ -463,7 +378,6 @@ function uuidV4() {
 }
 
 
-// ──────────────────────────────────────────────────────────── 短信登录（passport 网页版）
 
 const lastLoginSendAt = {};
 let pendingLogin = null;
@@ -521,11 +435,11 @@ function modPow(base, exp, mod) {
     return r;
 }
 
-/** RSA PKCS#1 v1.5 公钥加密；passport 网页 JS 的 RSAKey.encrypt 返回 hex，不是 Base64。 */
+// passport 使用 RSA PKCS#1 v1.5；RSAKey.encrypt 输出 hex，不是 Base64。
 function rsaEncrypt(text, modulusHex, exponentHex) {
     let hex = String(modulusHex || '').replace(/^0x/i, '').replace(/\s+/g, '');
     if (hex.length % 2 === 1) hex = '0' + hex;
-    // modulus 是 1024-bit，JSON 里常带一个符号位 00；去掉它才是真正的 k=128
+    // 1024 位模数的 JSON 表示可能带符号字节 00；实际 k=128。
     if (hex.length > 256 && hex.slice(0, 2) === '00') hex = hex.slice(2);
     const k = hex.length / 2;
     if (k < 64 || k > 512) throw new Error('passport 公钥长度异常: ' + hex.length);
@@ -649,7 +563,7 @@ function uidFromText(text) {
         const m = s.match(pats[i]);
         if (m && m[1]) {
             let v = m[1];
-            try { v = decodeURIComponent(v); } catch (e) { /* ignore */ }
+            try { v = decodeURIComponent(v); } catch (e) {  }
             if (v.length >= 6 && v.length <= 128) return v;
         }
     }
@@ -662,7 +576,7 @@ function uidFromCookies(cookie) {
         const m = parts[i].match(/^\s*(uid|userId|user_id)\s*=\s*([^;]+)$/i);
         if (m && m[2]) {
             let v = m[2].trim();
-            try { v = decodeURIComponent(v); } catch (e) { /* ignore */ }
+            try { v = decodeURIComponent(v); } catch (e) {  }
             if (v.length >= 6 && v.length <= 128) return v;
         }
     }
@@ -688,7 +602,7 @@ function sendLoginCode(msisdn) {
     const phone = String(msisdn || '').trim();
     if (!/^1[3-9]\d{9}$/.test(phone)) throw new Error('手机号格式不对');
     const now = Date.now();
-    // 按手机号分别限流：账号 A 发过码不应阻止账号 B 发码。
+    // 短信发码限流按手机号隔离。
     if (lastLoginSendAt[phone] && now - lastLoginSendAt[phone] < 60000) {
         throw new Error('该手机号发码太频繁，请 60 秒后再试');
     }
@@ -764,7 +678,7 @@ function probeLoginUser(token, cookie) {
                 if (!uid) uid = uidFromText(r.body);
                 if (uid) return { uid: uid, cookie: mergeCookies(cookies[j], setCookieHeader(r)) };
             } catch (e) {
-                // 继续探测；不在日志里打印 token
+                // 探测失败继续后续身份路径；日志不得输出 token。
             }
         }
     }
@@ -860,13 +774,11 @@ function parseMcloudAuth(raw) {
     };
 }
 
-/** 云盘 auth → 咪咕身份：**唯一**做换票的地方（手贴、同步、重换票都走它）。
- *
- *  两发照抓包：① `querySpecTokenV2{toSourceId:012008}` 铸票；
- *             ② `token-validate?token=ANDT<票>&type=2&sourceId=220029` 换 userId。
- *
- *  `deviceid` 传空 ⇒ 新造一个；传已有的 ⇒ **沿用那台设备**（重换票时不让设备 churn）。
- *  ⚠ 返回值只带身份（phone/uid/deviceid），**不带也不留**云盘 auth —— 那份每次现读。 */
+/**
+ * 云盘 auth 换票唯一入口，手贴、同步与重换票共用。
+ * 先 querySpecTokenV2(toSourceId=012008)，再 token-validate(token=ANDT<票>, type=2, sourceId=220029)。
+ * deviceid 为空时新建，非空时沿用；返回值不包含云盘 auth。
+ */
 function mintAndValidate(rawAuth, cfg, deviceid) {
     const auth = parseMcloudAuth(rawAuth);
     const mintHeaders = {
@@ -944,27 +856,15 @@ function importMcloudAuth(rawAuth, label) {
     };
 }
 
-// ──────────────────────────────────────────────────────────── 移动云盘联动
-//
-// 用户口径（2026-11-17）：「咪咕那边没有对 auth 的维护，但是云盘这边有，所以
-// 两把联动一下，咪咕能利用云盘的配置生成账号，并且账号直接从云盘那拿」；
-// 「禁用就是跳过该账号从 mcloud 联动」。
-//
-// 所以这一节的定位很窄：**只读**云盘的账号表，把账号变成咪咕身份。
-//   · 不复制、不缓存云盘 auth —— 每次同步/重换票都现读，云盘续期过的就是新的；
-//   · 不写云盘那边的任何文件（一个字节都不写）；
-//   · 禁用（`link_disabled`）的账号整段跳过：不新建、不更新、**不重换票**，
-//     已经存在的那台账号**原样保留**照旧跑（用户口径：禁用 ≠ 删除）。
-//
-// 路径是面板仓里**已经写明的约定**（mcloud-plugin/docs/architecture.md §3：
-// 「另三个插件用 join(dirname(自己的 data_dir), 'mcloud') 指过去」）。
+// 云盘账号表只读；不缓存 auth，每次同步或重换票重新读取。
+// link_disabled 跳过联动但保留已有账号；云盘不可读与账号已删除必须区分，不能据此删除本地账号。
+// 跨插件账号表路径契约：join(dirname(自己的 data_dir), 'mcloud')。
 
-/** 云盘账号表在 `shared.json` 里的键（mcloud 的 `STATE_ACCOUNTS`）。 */
 const MCLOUD_ACCOUNTS_KEY = 'mcloud.accounts';
-/** 只给 CI / 排查用的覆盖口子：指向一份 shared.json（或一个不存在的路径，用来跑反向例）。 */
+// MGMUSIC_MCLOUD_STORE 仅供自检或排查覆盖账号表路径；不存在时用于验证降级。
 const MCLOUD_STORE_ENV = 'MGMUSIC_MCLOUD_STORE';
 
-/** 自己的数据目录（加载期算一次，谁先要谁算）。空串 = 算不出来 ⇒ 配置读写与联动都不可用。 */
+// 数据目录加载期缓存；空串表示配置读写与联动不可用。
 let MY_DATA_DIR = null;
 async function initDataDir() {
     if (MY_DATA_DIR) return MY_DATA_DIR;
@@ -977,7 +877,6 @@ async function initDataDir() {
     }
     return MY_DATA_DIR;
 }
-/** 云盘账号表要用数据目录 —— 复用 initDataDir()，不重复问宿主。 */
 async function initMcloudStore() {
     await initDataDir();
 }
@@ -996,18 +895,15 @@ function mcloudStoreFile() {
     return join(dirname(MY_DATA_DIR), 'mcloud', 'shared.json');
 }
 
-/** 读不到 ≠ 没有账号。带 `code` 让调用方**降级**而不是当成空表。 */
+// 读取失败抛出 MCLOUD_UNAVAILABLE，调用方降级；不能当作空账号表。
 function mcloudUnavailable(reason) {
-    /** 带自定义 code，调用方据此降级 */
     const e = /** @type {Error & {code?: string}} */ (new Error('读不到云盘账号：' + reason));
     e.code = 'MCLOUD_UNAVAILABLE';
     return e;
 }
 
-/** 解析 shared.json 的文本 → 云盘账号清单。**纯函数**（自检/排查可以直接喂字符串）。
- *
- *  滤掉三类：`disabled === true`（云盘那边停用的）、缺 id/auth 的、形状不对的元素。
- *  手机号解析不出来的**保留**（`broken: true`）：界面上要看得见它，才能禁用它。 */
+// 解析 shared.json 并过滤停用、缺 id/auth 或形状错误的账号。
+// auth 无法解析手机号时保留 broken 项，供界面显示和禁用。
 function parseMcloudAccounts(text) {
     let doc;
     try {
@@ -1051,12 +947,12 @@ function parseMcloudAccounts(text) {
     return out;
 }
 
-/** 读云盘账号表（只读）。读不到 ⇒ 抛 `MCLOUD_UNAVAILABLE`。 */
+// 只读云盘账号表；读取失败抛 MCLOUD_UNAVAILABLE。
 function readMcloudAccounts() {
     const file = mcloudStoreFile();
     if (!file) throw mcloudUnavailable('宿主没给数据目录');
     try {
-        statSync(file); // ⚠ LLRT 的 node:fs **没有 existsSync**（见文件头的契约差异）
+        statSync(file);
     } catch (e) {
         throw mcloudUnavailable('云盘插件的账号表不在（' + file + '）');
     }
@@ -1069,7 +965,6 @@ function readMcloudAccounts() {
     return parseMcloudAccounts(text);
 }
 
-/** 禁用的账号（云盘账号 id 或手机号）。归一：去空、去重、只留字符串。 */
 function linkDisabledList(cfg) {
     const raw = (cfg && cfg.link_disabled) || [];
     const out = [];
@@ -1082,8 +977,7 @@ function linkDisabledList(cfg) {
     return out;
 }
 
-/** 这条云盘账号被禁用了没有 —— 按 id **或**手机号认。
- *  ⚠ 两个都要认：云盘那边有 `anon-xxxx` 这种 id（与手机号不同值），只认 id 会被绕过。 */
+// 禁用同时匹配云盘 id 与手机号；anon id 与手机号可能不同。
 function isLinkDisabled(cfg, acc) {
     const list = linkDisabledList(cfg);
     for (let i = 0; i < list.length; i += 1) {
@@ -1093,11 +987,7 @@ function isLinkDisabled(cfg, acc) {
     return false;
 }
 
-/** 一条云盘账号在联动名单里的键：**id 和手机号都算**（禁用时两个都写，启用时两个都删）。
- *
- *  为什么要成对：云盘那边有 `anon-xxxx` 这种 id（与手机号不同值）。只写 id，换个入口
- *  按手机号禁用/启用就对不上；只写手机号，账号重新登录换了 auth 但 id 没变时又认不出。
- *  两个都写、两个都认，才没有「明明禁了却还在同步」这种角落。 */
+// 联动禁用/启用必须成对处理云盘 id 与手机号，避免入口间键不一致。
 function accountLinkKeys(acc) {
     const out = [];
     if (!acc) return out;
@@ -1108,7 +998,6 @@ function accountLinkKeys(acc) {
     return out;
 }
 
-/** 一台咪咕设备在联动名单里的键：先 `mcloudId`，再手机号。 */
 function deviceLinkKeys(dev) {
     const out = [];
     if (!dev) return out;
@@ -1119,7 +1008,7 @@ function deviceLinkKeys(dev) {
     return out;
 }
 
-/** 这台设备的云盘联动被禁用了没有。**只看配置**，不读云盘文件 —— 云盘读不到时也要答得出来。 */
+// 联动状态只读配置，不依赖云盘文件可读。
 function isDeviceLinkDisabled(cfg, dev) {
     const list = linkDisabledList(cfg);
     const keys = deviceLinkKeys(dev);
@@ -1129,7 +1018,6 @@ function isDeviceLinkDisabled(cfg, dev) {
     return false;
 }
 
-/** 往联动名单里加键（去重、去空）。返回真正加进去的那几个。 */
 function addLinkKeys(cfg, keys) {
     const list = linkDisabledList(cfg);
     const added = [];
@@ -1143,7 +1031,6 @@ function addLinkKeys(cfg, keys) {
     return added;
 }
 
-/** 从联动名单里删键（去空）。返回真正删掉的那几个。 */
 function dropLinkKeys(cfg, keys) {
     const list = linkDisabledList(cfg);
     const removed = [];
@@ -1156,10 +1043,7 @@ function dropLinkKeys(cfg, keys) {
     return removed;
 }
 
-/** 这条云盘账号在 devices 里的下标：**先按 mcloudId，再按手机号**。
- *
- *  ⚠ 手机号那一步是必须的：老账号（短信登录建的 / 手贴 auth 建的）没有 mcloudId，
- *  只按 id 找会再造一台重复账号 —— 那正是「同一个号两条记录」的老毛病。 */
+// 查找设备先 mcloudId 后手机号；旧账号可能没有 mcloudId，仅按 id 会重复建号。
 function findLinkIndex(cfg, acc) {
     for (let i = 0; i < cfg.devices.length; i += 1) {
         const d = cfg.devices[i];
@@ -1173,12 +1057,8 @@ function findLinkIndex(cfg, acc) {
     return -1;
 }
 
-/** 把云盘账号同步成咪咕账号（**幂等**）。
- *
- *  三种结果：新建 / 认回（已有身份，0 请求）/ 换票（缺身份才发那两发）。
- *  禁用的一律跳过；云盘那边「停用」的已经在 `readMcloudAccounts` 里滤掉了。
- *  ⚠ **不删任何账号**：云盘那边没有了的号，咪咕这边原样留着（「云盘暂时读不到」和
- *    「云盘真删了」在文件层面长得一样，照它删就是数据事故）。 */
+// 同步为幂等操作：新建、认回或仅在缺身份时换票。
+// 禁用账号跳过；云盘中消失的本地账号不删除，因为无法区分读取失败与真实删除。
 function syncFromMcloud() {
     let accounts;
     try {
@@ -1279,10 +1159,7 @@ function syncFromMcloud() {
     };
 }
 
-/** 重换票：拿云盘**当前**的凭据，把这台设备重铸一遍身份。
- *
- *  只在联动账号跑挂时用（见 `relinkIfLinked`）。禁用的一律不换 —— 用户口径是
- *  「跳过该账号从 mcloud 联动」，那就包括不向云盘要东西。 */
+// 联动账号失败时使用云盘当前凭据重换票；禁用账号不换票。
 function relinkDevice(cfg, dev) {
     const accounts = readMcloudAccounts();
     let acc = null;
@@ -1308,10 +1185,10 @@ function relinkDevice(cfg, dev) {
     return acc;
 }
 
-/** 跑挂了先自救一次：联动账号 ⇒ 重换票 + 重试一次，返回重试的结果（没救就返回 null）。
- *
- *  三不要：短信账号不碰、禁用账号不碰（`relinkDevice` 会拒）、每台每轮最多一次。
- *  重换票会造新会话，而抓包 §6.1 明写「票据重放/会话叠加**未测**」⇒ 绝不预防性换。 */
+/**
+ * 联动账号失败时最多重换票并重试一次；短信账号与禁用账号不处理。
+ * TODO(待确认): 票据重放/会话叠加风险未验证，因此不做预防性换票。
+ */
 function relinkIfLinked(cfg, dev, index, attempt, fn) {
     if (!dev || dev.source !== 'mcloud-auth' || attempt.relinked) return null;
     try {
@@ -1327,10 +1204,7 @@ function relinkIfLinked(cfg, dev, index, attempt, fn) {
     return fn();
 }
 
-/** 身份校验 + 一次自救：联动账号校验不过 ⇒ 用云盘最新凭据重换票，再校验一次。
- *
- *  为什么盯「身份校验」这一处：咪咕那边登录态失效时，最先崩的就是它
- *  （`getMyPage` 拿不到 userId / uid 对不上）。短信账号不做任何手脚。 */
+// 身份校验失败时，联动账号可用云盘最新凭据重换票再校验一次；短信账号不自动换票。
 function ensureIdentity(cfg, dev, index) {
     try {
         return assertIdentity(dev, cfg);
@@ -1348,8 +1222,7 @@ function ensureIdentity(cfg, dev, index) {
     }
 }
 
-/** 同步版本的自救包装（签到 / 查询这些同步步骤机用它）：
- *  跑挂了且是联动账号 ⇒ 重换票 + 重试一次；重试还不行就把**原来的**错抛出去。 */
+// 同步步骤机的自救包装：仅联动账号重换票并重试一次；仍失败时抛原错误。
 function withRelinkSync(cfg, dev, index, fn) {
     try {
         return fn();
@@ -1360,7 +1233,6 @@ function withRelinkSync(cfg, dev, index, fn) {
     }
 }
 
-/** 联动清单（界面「云盘账号」那张卡用）：每条带 linked / disabled / broken 三个判据。 */
 function linkReport() {
     const cfg = loadConfig();
     let accounts = null;
@@ -1401,13 +1273,8 @@ function linkReport() {
     return out;
 }
 
-/** 禁用 / 启用某条云盘账号（只改 `link_disabled`，**不碰 devices**）。
- *
- *  `id` 可以是云盘账号 id，也可以是手机号（两个都认）。云盘读得到的时候按那条账号凑齐
- *  全部键（云盘 id + 手机号 + 本机设备的 mcloudId/手机号）一起加、一起删 —— 少删一个键
- *  就会「点了启用却还在跳过」。云盘读不到时只动给的那个键：不能因为云盘临时读不到就
- *  拒绝「恢复联动」。
- */
+// 禁用/启用只修改 link_disabled，不修改 devices。
+// 云盘可读时成对处理 id 与手机号；不可读时仍允许修改显式 key，避免临时故障阻断恢复。
 function setLinkDisabled(id, disabled) {
     const key = String(id || '').trim();
     if (!key) throw new Error('要给云盘账号的 id');
@@ -1423,7 +1290,7 @@ function setLinkDisabled(id, disabled) {
             break;
         }
     } catch (e) {
-        /* 云盘读不到：只动给的那个键（user 口径：恢复联动不能因为云盘挂了就做不到） */
+        // 云盘不可读时只改显式 key，恢复联动不依赖云盘可用。
     }
     if (disabled) addLinkKeys(cfg, keys);
     else dropLinkKeys(cfg, keys);
@@ -1431,16 +1298,8 @@ function setLinkDisabled(id, disabled) {
     return linkReport();
 }
 
-/** 删掉一台咪咕账号，**顺手把它从云盘联动里摘掉**（否则下次同步/每日任务又把它加回来）。
- *
- *  这就是「删了还会从云盘同步」那个坑的落点：删除只删本地面板里的凭证，云盘那条账号还
- *  在，`link_disabled` 又没记它 ⇒ 下一次 `syncFromMcloud()` 按云盘新建一台，看起来像
- *  「删不掉」。所以删除时默认 `disable_link: true`（只对联动来的号有意义）。
- *
- *  认账号：有 `index` 就用它（UI 传的就是它），`uid` 只当**校验** —— 列表被改过就报错让人
- *  刷新；只给了 `uid` 才按 uid 找。宁可这次删失败，也不能删错号。
- *  `opts.disable_link` 显式给 false 才「只删不禁用」（老账号、或者用户明知还会同步回来）。
- */
+// 删除账号默认同时禁用联动，防止下次同步重建。
+// index 用于定位，uid 用于校验；不一致时拒绝删除。只有显式 disable_link=false 才保留联动。
 function removeDevice(opts) {
     const options = opts || {};
     const cfg = loadConfig();
@@ -1449,8 +1308,6 @@ function removeDevice(opts) {
     const hasIndex = Number.isInteger(wantIndex) && wantIndex >= 0 && wantIndex < cfg.devices.length;
     let at = -1;
     if (hasIndex) {
-        // 有下标就用下标（UI 传的就是它），uid 只当**校验**：列表被人改过 ⇒ 报错让人刷新，
-        // 宁可这次删失败，也不能删错号。
         at = wantIndex;
         if (wantUid && String(cfg.devices[at].uid || '') !== wantUid) {
             throw new Error('账号列表已经变了，刷新一下再删');
@@ -1469,7 +1326,7 @@ function removeDevice(opts) {
     const keys = deviceLinkKeys(dev);
     const label = deviceLabel(dev, at);
     cfg.devices.splice(at, 1);
-    // 先删账号再改名单：两步都在同一份 cfg 里，一次 saveConfig 落盘（不会出现「删了没禁」的中间态）
+    // 账号与禁用名单在同一 cfg 中一次 saveConfig，避免删除成功但未禁用的中间态。
     const added = disableLink ? addLinkKeys(cfg, keys) : [];
     saveConfig(cfg);
     return {
@@ -1536,13 +1393,10 @@ function loginWithCode(msisdn, code) {
         throw new Error('登录失败: ' + (d.message || ('status=' + d.status)));
     }
 
-    // 网页 passport 只回 LTToken/USessionID，不回 uid：先看响应里有没有，
-    // 没有就用手机号走 H5 身份页解析（见下）。**拿不到真实 uid 就不保存设备** ——
-    // 写错账号比这次失败更糟（老版就是这么定的，保留）。
+// passport 不返回 uid 时按手机号解析真实身份；未取得真实 uid 不保存设备，防止写入错误账号。
     let uid = '';
     const cfgNow = loadConfig();
-    // 同一手机号之前登录过就沿用它的 deviceid（ce 是 uid+msisdn+deviceid 的哈希，
-    // 换 deviceid 等于换设备，服务端会当成新登录）。
+// 同一手机号沿用既有 deviceid；设备变化会被上游视为新登录。
     let deviceid = '';
     for (let i = 0; i < cfgNow.devices.length; i += 1) {
         const dv = cfgNow.devices[i];
@@ -1554,7 +1408,6 @@ function loginWithCode(msisdn, code) {
     if (!deviceid) deviceid = uuidV4();
     if (!uid) uid = findUid(d);
     if (!uid || String(uid) === '0') {
-        // 网页 passport 只回 LTToken/USessionID，不回 uid；用手机号走 H5 身份页解析。
         try {
             uid = resolveUidByPhone(phone, deviceid, cfgNow);
         } catch (e) {
@@ -1574,8 +1427,8 @@ function loginWithCode(msisdn, code) {
             break;
         }
     }
-    // 老版删 login-pending.json；0.4.x 是 state 键，删不到就忽略（幂等）。
-    try { stateDel(ST_LOGIN_PENDING); } catch (e) { /* 没有就忽略 */ }
+    // 登录成功后删除 state 中的 pending 键；不存在时忽略，保持幂等。
+    try { stateDel(ST_LOGIN_PENDING); } catch (e) {  }
     const lines = ['[migu-' + phone.slice(-4) + '] 短信登录成功，H5 凭证已生成'
         + '（uid=' + mask(String(uid), 6, 4) + ', deviceid=' + mask(deviceid, 8, 4) + '）'];
     try {
@@ -1595,7 +1448,7 @@ function inWindow(win) {
     return h >= win[0] && h < win[1];
 }
 
-/** 任务之间的随机间隔；墙钟超过 45s 后不再加，避免撞面板 60s 预算。 */
+// 随机间隔累计超过 45 秒后停止等待，避免超过面板 60 秒预算。
 function sleepMs(ms) {
     return new Promise(function (resolve) { setTimeout(resolve, ms); });
 }
@@ -1607,9 +1460,7 @@ async function taskPause(cfg, started) {
     if (max <= 0) return;
     if (started && Date.now() - started > 45000) return;
     let ms = min + Math.floor(Math.random() * (Math.max(min, max) - min + 1));
-    // 新面板 setTimeout 上限 5000ms（超了直接抛错）。老配置允许 max_ms 到 15000，
-    // 这里收敛到 5s —— 唯一一处时间上的行为差异，为了让「配了 10s 间隔」不至于整轮炸掉。
-    // 真需要长等应该用 await host.sleep(ms)。
+// LLRT setTimeout 上限 5000ms；配置间隔收敛到 5 秒，更长等待使用 host.sleep。
     if (ms > 5000) ms = 5000;
     if (ms > 0) await sleepMs(ms);
 }
@@ -1622,23 +1473,16 @@ function overBudget(started) {
     return started && Date.now() - started > RUN_BUDGET_MS;
 }
 
-// ──────────────────────────────────────────────────────────── 配置文件（唯一真值）
-//
-// 用户配置只有一份：`<PANEL_DATA_DIR>/plugin-data/mgmusic/config.json`（UTF-8 JSON 对象，顶层
-// 带 `schema_version`）。三条写/读通路，落点都是它：
-//   · 面板「插件 → 配置」表单：PUT /api/plugins/mgmusic/config（面板原子写 + 0600 + 重载插件）
-//   · 插件 WebUI：POST /plugins/mgmusic/api/config → saveConfig() → writeConfigFile()（原子写，不重载）
-//   · 云盘联动 / 短信登录：内部 saveConfig()，同上
-// 读只有一条：loadConfig() **每次都重新读文件**（不缓存），所以谁写完都立刻生效 ——
-// 这就是「写配置之后怎么生效」的答案：靠重读，不靠重载；面板保存多一次重载只是顺带。
+// config.json 是唯一用户配置，UTF-8、0600；面板表单、WebUI、短信登录与联动均写该文件。
+// loadConfig() 每次重读，写入无需重载即可生效。
 const SCHEMA_VERSION = 1;
 
-/** 配置文件路径。拿不到 plugin_data_dir 时返回 ''（此时读写都报错，不再退回 state）。 */
+// 无数据目录时返回空路径；配置读写报错，不回退到 state。
 function configFilePath() {
     return MY_DATA_DIR ? join(MY_DATA_DIR, 'config.json') : '';
 }
 
-/** 文件在不在。LLRT 的 node:fs 里 existsSync 不可靠，统一用 statSync + try/catch。 */
+// LLRT existsSync 不可靠，文件存在性统一用 statSync + try/catch。
 function fileExists(path) {
     if (!path) return false;
     try {
@@ -1649,7 +1493,7 @@ function fileExists(path) {
     }
 }
 
-/** 读原文件。missing 区分「还没写过」和「读坏了」—— 两者处理方式不同。 */
+// missing 表示文件从未写入；损坏 JSON 必须报错且不覆盖。
 function readConfigFile() {
     const path = configFilePath();
     if (!path) {
@@ -1668,17 +1512,14 @@ function readConfigFile() {
     }
 }
 
-/**
- * 备份当前配置 → config.json.bak-<tag>-<时间戳>（0600）。
- * LLRT 的 node:fs **没有 copyFileSync**，所以是「读出来再写」；备份失败只 warn，不挡主流程。
- */
+// 备份当前配置为 0600；LLRT 无 copyFileSync，使用读后写。备份失败仅告警。
 function backupConfigFile(tag) {
     const cur = readConfigFile();
     if (!cur.ok || !cur.text) return '';
     const to = cur.path + '.bak-' + String(tag || 'save') + '-' + Date.now();
     try {
         writeFileSync(to, cur.text, { mode: 0o600 });
-        try { chmodSync(to, 0o600); } catch (e2) { /* 已经是 0600 */ }
+        try { chmodSync(to, 0o600); } catch (e2) {  }
         return to;
     } catch (e) {
         warn('[' + PLUGIN + '] 配置备份失败（继续写）：' + (e && e.message ? e.message : e));
@@ -1686,11 +1527,7 @@ function backupConfigFile(tag) {
     }
 }
 
-/**
- * 原子写配置：同目录 .tmp（0600）→ rename 覆盖。
- * 为什么不是直接覆盖：写到一半被打断会留下半截 JSON，下次 loadConfig 直接坏掉。
- * LLRT 没有 unlinkSync —— rename 成功就不会留 tmp；rename 失败时 tmp 留着也无害。
- */
+// 同目录 0600 临时文件原子 rename，避免中断留下半截 JSON；rename 失败时保留临时文件。
 function writeConfigFile(cfg, opts) {
     const path = configFilePath();
     if (!path) throw new Error('拿不到 plugin_data_dir，没法写配置');
@@ -1699,22 +1536,22 @@ function writeConfigFile(cfg, opts) {
     const body = JSON.stringify(cfg, null, 2) + '\n';
     const tmp = path + '.tmp';
     writeFileSync(tmp, body, { mode: 0o600 });
-    try { chmodSync(tmp, 0o600); } catch (e) { /* 已经是 0600 */ }
+    try { chmodSync(tmp, 0o600); } catch (e) {  }
     renameSync(tmp, path);
     return { path: path, bytes: body.length };
 }
 
-/** 把原始 JSON 归一成运行用的 cfg（补默认值、夹范围、丢掉废弃字段）。纯函数。 */
+// 归一化配置：补默认值、限制范围并丢弃废弃字段；纯函数。
 function normalizeConfig(raw) {
     const src = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
     const cfg = Object.assign({}, DEFAULTS, src);
     cfg.schema_version = SCHEMA_VERSION;
     if (!Array.isArray(cfg.devices)) cfg.devices = [];
-    delete cfg.app_import; // 老版本的「macOS App 账号导入」已整段删除（2026-11-13），旧字段直接忽略
+    delete cfg.app_import; // app_import 已废弃；旧字段忽略，不恢复到运行配置。
     cfg.comment = Object.assign({}, DEFAULTS.comment,
         (typeof src.comment === 'object' && !Array.isArray(src.comment)) ? src.comment : {});
     cfg.topup_min = clampInt(cfg.topup_min, 0, 1440, DEFAULTS.topup_min);
-    delete cfg.readonly; // 旧配置里的 readonly 字段直接忽略
+    delete cfg.readonly; // readonly 已废弃；旧字段忽略。
     cfg.report_ms = clampInt(cfg.report_ms, 1000, 6 * 3600 * 1000, DEFAULTS.report_ms);
     cfg.timeout_ms = clampInt(cfg.timeout_ms, 1000, 60000, DEFAULTS.timeout_ms);
     cfg.task_interval = Object.assign({}, DEFAULTS.task_interval,
@@ -1728,14 +1565,7 @@ function normalizeConfig(raw) {
     return cfg;
 }
 
-/**
- * 读配置（**每次调用都读文件**）。
- *
- * 三种情况分得很清：
- *   · 文件不存在 → 按 DEFAULTS 跑（新装，或迁移还没跑；迁移会马上把文件写出来）
- *   · 文件是坏 JSON → **抛错**，消息里带路径。插件不覆盖坏文件，任务/接口把这个错原样报给人
- *   · 正常 → 归一化后返回
- */
+// 每次读取磁盘配置：缺失时用默认值；坏 JSON 抛错且不覆盖；正常时归一化返回。
 function loadConfig() {
     const path = configFilePath();
     if (!path) throw new Error('拿不到 plugin_data_dir，配置不可用');
@@ -1760,7 +1590,7 @@ function loadConfig() {
     return normalizeConfig(raw);
 }
 
-/** 校验后写文件。这是插件侧**唯一**的配置写入口（面板表单那条由面板自己写，落点是同一份文件）。 */
+// 插件侧配置写入口；面板表单直接写同一文件。
 function saveConfig(input) {
     const cfg = validateConfig(Object.assign({}, input, { schema_version: SCHEMA_VERSION }));
     cfg.schema_version = SCHEMA_VERSION;
@@ -1768,7 +1598,7 @@ function saveConfig(input) {
     return cfg;
 }
 
-/** devices 的身份键：ce 优先，没有就 uid+msisdn，再没有就 deviceid。 */
+// 设备身份键优先级：ce、uid+msisdn、deviceid。
 function deviceKeyOf(d) {
     if (!d || typeof d !== 'object') return '';
     if (d.ce) return 'ce:' + String(d.ce);
@@ -1777,14 +1607,7 @@ function deviceKeyOf(d) {
     return '';
 }
 
-/**
- * 迁移时的合并规则：**state 优先、文件补缺**。
- *   · 标量（topup_min / cert / tls / report_ms …）：state 里有就用 state 的 ——
- *     0.4.x～0.6.x 期间用户是在插件界面里改的，改到的就是 state 那一份。
- *   · comment / task_interval：逐键合并，state 的赢。
- *   · devices：并集，按身份键去重；state 的排前面（顺序 = 用户看到的顺序）。
- *   · link_disabled：并集。
- */
+// 迁移合并：标量 state 优先；comment/task_interval 逐键合并；devices 按身份键并集去重，state 顺序优先；link_disabled 取并集。
 function mergeConfigs(fileRaw, legacyRaw) {
     const file = (fileRaw && typeof fileRaw === 'object' && !Array.isArray(fileRaw)) ? fileRaw : {};
     const legacy = (legacyRaw && typeof legacyRaw === 'object' && !Array.isArray(legacyRaw)) ? legacyRaw : {};
@@ -1824,17 +1647,9 @@ function mergeConfigs(fileRaw, legacyRaw) {
 }
 
 /**
- * 一次性迁移：mgmusic.config（旧 state）+ 磁盘 config.json → 唯一的那份 config.json。
- *
- * 幂等：迁移标记 mgmusic.migration_v1 在就整个跳过。步骤：
- *   1) 读文件；坏 JSON 就 **rename 成 config.json.bad-<ts>** 留档（不删、不覆盖），按「没有文件」处理
- *   2) 读旧 state（有就解析；坏了当没有）
- *   3) 合并（见 mergeConfigs）并校验；校验不过 → 备份 + 用 DEFAULTS
- *   4) 文件本来就在就先备份（.bak-migrate-<ts>），再原子写 0600
- *   5) 旧 state 收尾：原文存进 mgmusic.config.legacy（只读备份）→ 删 mgmusic.config
- *      → 删老的双轨标记 mgmusic.seed_marker → 打 mgmusic.migration_v1
- *
- * 之后**再也不看 state 里的配置**：唯一的真值就是那个文件。
+ * 一次性迁移旧 state 配置与磁盘文件到唯一 config.json。
+ * migration_v1 存在时跳过。坏 JSON 留档；校验失败则备份后写默认配置。
+ * 文件先备份再原子写；旧 state 原文存入 config.legacy，随后删除旧键与 seed_marker。
  */
 async function migrateConfigOnce() {
     if (stateGet(ST_MIGRATION) !== null) return { migrated: false, reason: '已迁移过' };
@@ -1844,7 +1659,6 @@ async function migrateConfigOnce() {
         return { migrated: false, reason: '没有数据目录' };
     }
 
-    // 1) 文件
     let fileRaw = null;
     let fileText = '';
     let badMoved = '';
@@ -1858,7 +1672,7 @@ async function migrateConfigOnce() {
         } catch (e) {
             badMoved = path + '.bad-' + Date.now();
             try {
-                renameSync(path, badMoved); // 原样移走：不覆盖、不删除用户的坏文件
+                renameSync(path, badMoved); // 坏文件原样改名留档，不覆盖或删除。
             } catch (e2) {
                 badMoved = '';
             }
@@ -1871,8 +1685,7 @@ async function migrateConfigOnce() {
         warn('[' + PLUGIN + '] 读 config.json 失败（按没有文件处理）：' + cur.error);
     }
 
-    // 1.5) 文件比本插件新（用户先升了插件又回退）：按只读用，什么都别改 ——
-    //      改写它等于用旧格式覆盖新格式，那是数据损失。旧 state 也不动（没合并过，留着）。
+// 文件 schema 比插件新时只读使用，不改文件或旧 state，防止旧版本覆盖新格式。
     const fileSchema = (fileRaw && typeof fileRaw.schema_version === 'number') ? fileRaw.schema_version : null;
     if (fileSchema !== null && fileSchema > SCHEMA_VERSION) {
         warn('[' + PLUGIN + '] config.json 的 schema_version=' + fileSchema
@@ -1881,7 +1694,6 @@ async function migrateConfigOnce() {
         return { migrated: false, reason: '文件是更新版本写的' };
     }
 
-    // 2) 旧 state 里的那份配置
     const legacyText = stateGet(ST_LEGACY_STATE_CONFIG);
     let legacyRaw = null;
     if (legacyText) {
@@ -1893,7 +1705,6 @@ async function migrateConfigOnce() {
         }
     }
 
-    // 3) 合并 + 校验
     let source = 'defaults';
     if (fileRaw && legacyRaw) source = 'merge';
     else if (legacyRaw) source = 'state';
@@ -1912,7 +1723,6 @@ async function migrateConfigOnce() {
     }
     merged.schema_version = SCHEMA_VERSION;
 
-    // 4) 写文件（本来没有文件就不用备份；坏文件已经移走了）
     try {
         writeConfigFile(merged, { backup: fileRaw ? 'migrate' : '' });
     } catch (e) {
@@ -1921,7 +1731,6 @@ async function migrateConfigOnce() {
         return { migrated: false, reason: '写文件失败' };
     }
 
-    // 5) 旧 state 收尾
     if (legacyText) stateSet(ST_LEGACY_CONFIG, legacyText);
     if (legacyText !== null) stateDel(ST_LEGACY_STATE_CONFIG);
     stateDel(ST_SEED_MARK_OLD);
@@ -1950,7 +1759,6 @@ function certOf(cfg) {
     return cfg.cert && cfg.cert.length >= 32 ? cfg.cert : DEFAULT_CERT_PREFIX;
 }
 
-// ──────────────────────────────────────────────────────────── HTTP
 
 function fetchRaw(method, url, headers, body, cfg) {
     const opts = {
@@ -1962,7 +1770,7 @@ function fetchRaw(method, url, headers, body, cfg) {
     if (cfg.tls === 'native') opts.tls = 'native';
     let res;
     try {
-        res = host.http_fetch(url, opts);   // 同步 op（同一份实现，SSRF 门也在）
+        res = host.http_fetch(url, opts);
     } catch (e) {
         throw new Error('请求失败: ' + (e && e.message ? e.message : e));
     }
@@ -2074,7 +1882,7 @@ function nativeHeaders(dev, ce, ts, sign, body) {
     return h;
 }
 
-/** Android App 的评论头；插件内置 mgSign 是 Android V005，实测可发评论。 */
+// Android V005 评论头与内置 mgSign 配套使用。
 function androidCommentHeaders(dev, ce, ts, sign, body, resourceId) {
     const h = {
         appid: 'music',
@@ -2110,8 +1918,7 @@ function androidCommentHeaders(dev, ce, ts, sign, body, resourceId) {
 function commentBody(dev, cfg) {
     const c = cfg.comment || {};
     if (c.body && typeof c.body === 'object') return JSON.stringify(c.body);
-    // 2026-11-05 抓包：App 实际只发这五个字段，source 固定 app。
-    // Android 头实测 fkToken 可空；iOS 头仍需要 App 生成的 fkToken。
+// 评论体使用 source='app'；Android fkToken 可空，iOS 需要 App 生成的 fkToken。
     const obj = {
         commentInfo: String(c.comment_info || c.content || '好听'),
         resourceType: String(c.resource_type || '2021'),
@@ -2124,7 +1931,7 @@ function commentBody(dev, cfg) {
     return JSON.stringify(obj);
 }
 
-/** 评论任务：只在 comment.enabled=true 时执行；默认关闭，未实测。 */
+// 评论任务由 comment.enabled 控制；默认开启，Android V005 路径可用。
 function commentTask(dev, cfg, label) {
     const c = cfg.comment || {};
     const st = queryState(dev, cfg);
@@ -2160,8 +1967,7 @@ function commentTask(dev, cfg, label) {
         headers.accept = '*/*';
         res = fetchRaw('POST', COMMENT_BASE + path, headers, body, cfg);
     } else {
-        // 2026-11-06 实测：Android 头 + mgSign(path+ce+ts+body) 可发评论；
-        // fkToken 可以留空，服务端仍回 000000，任务随即 1/1。
+// Android 评论签名输入为 path+ce+ts+body；fkToken 可空，成功以任务状态变为完成确认。
         const sign = mgSign([utf8(path + ce + ts + body)], certOf(cfg));
         const headers = androidCommentHeaders(dev, ce, ts, sign, body, c.song_id);
         res = fetchRaw('POST', COMMENT_BASE + path, headers, body, cfg);
@@ -2210,7 +2016,6 @@ function ensureOk(res, what) {
     return res.data;
 }
 
-// ──────────────────────────────────────────────────────────── 咪咕业务
 
 function queryState(dev, cfg) {
     const qt = ensureOk(callApi(dev, cfg, 'GET', '/act-task/query-tasks'), 'query-tasks');
@@ -2227,23 +2032,19 @@ function queryState(dev, cfg) {
     return { tasks: tasks, bean: bean };
 }
 
-/** 金币中心签到状态；签到不是 task-report，独立接口 /act-jbzx/sign。 */
+// 签到独立于 task-report，使用 /act-jbzx/sign。
 function querySignState(dev, cfg) {
     const r = ensureOk(callApi(dev, cfg, 'GET', '/act-jbzx/sign/status'), 'sign-status');
     return r.data || {};
 }
 
-/** 新人 7 天签到状态；只有返回 days/isSign 的账号才走这条链。 */
+// 新人签到状态以 days/isSign 为判据。
 function queryNewUserSignState(dev, cfg) {
     const r = ensureOk(callApi(dev, cfg, 'GET', '/act-jbzx/new-user-receive/status'), 'new-user-sign-status');
     return r.data || {};
 }
 
-/**
- * 新人 7 天签到。2026-11-06 抓包：新账号的 App 点签到实际走
- * POST /act-jbzx/new-user-receive（body {}），返回 scoreNum=6；
- * 普通 /act-jbzx/sign 对这类账号回 200013“暂无法参与”。
- */
+// 新人签到走 /act-jbzx/new-user-receive，body 为 {}；普通 /sign 对无资格账号返回 200013。
 function newUserSignTask(dev, cfg, label) {
     let st;
     try {
@@ -2282,11 +2083,7 @@ function newUserSignTask(dev, cfg, label) {
     return null;
 }
 
-/**
- * 每日签到。已签直接跳过；未签才 POST /act-jbzx/sign。
- * 2026-11-06 实测：普通账号返回 isSign=true、signNum=2；再 POST 回 200001“今天已签到”。
- * 新账号走 new-user-receive，普通 sign 会回 200013。
- */
+// 每日签到已签时跳过；新人账号走 new-user-receive，普通 sign 返回 200013。
 function signTask(dev, cfg, label) {
     const lines = [];
     const nu = newUserSignTask(dev, cfg, label);
@@ -2313,10 +2110,10 @@ function signTask(dev, cfg, label) {
     } else if (code === '200001') {
         lines.push('[' + label + '] 签到: 今日已签，跳过');
     } else if (code === '200013') {
-        // 新号可能只走 new-user-receive；再试一次新人签到。
+        // 普通签到无资格时尝试一次新人签到。
         const retry = newUserSignTask(dev, cfg, label);
         if (retry) return retry;
-        // 仍无新人链：账号不符合活动资格；不是插件错误，不要污染 daily 失败数。
+        // 200013 且无新人资格时记跳过，不计为插件失败。
         lines.push('[' + label + '] 签到: SKIP 200013 暂无法参与（账号不符合活动资格）');
         return { ok: true, skipped: true, lines: lines };
     } else {
@@ -2328,13 +2125,13 @@ function signTask(dev, cfg, label) {
             lines.push('[' + label + '] 签到: 已确认（第' + Number(after.signNum || num + 1) + '天）');
         }
     } catch (e) {
-        // 写成功但回读失败时不要误报失败
+        // 写操作成功但回读失败不误报失败。
         lines.push('[' + label + '] 签到: 回读失败 ' + (e && e.message ? e.message : e));
     }
     return { ok: true, action: code === '000000', skipped: code === '200001', lines: lines };
 }
 
-/** 读 H5 当前登录身份；这是防“uid/ce 对不上却照写”的硬校验。 */
+// getMyPage 身份硬校验：userId 与配置不一致时禁止写操作。
 function queryIdentity(dev, cfg) {
     const r = ensureOk(callApi(dev, cfg, 'GET', '/v2.0/user/getMyPage.do'), 'getMyPage');
     const u = (r.data && r.data.userInfo) || {};
@@ -2355,13 +2152,7 @@ function assertIdentity(dev, cfg) {
     return id;
 }
 
-/**
- * 用手机号解析真实 uid。
- *
- * 2026-11-05 实测：`/v2.0/user/getMyPage.do` 是按 ce 里的 msisdn 找账号，
- * 不要求 uid 头与账号一致；因此短信登录成功后可以先用临时 uid 探测，
- * 拿到真实 userId 后再用真实 uid 重建 ce。这样不依赖 macOS App。
- */
+// 按 ce 中的 msisdn 解析真实 uid；临时 uid 可用于探测，取得 userId 后再重建 ce。
 function resolveUidByPhone(phone, deviceid, cfg) {
     const probeUid = 'probe';
     const probe = {
@@ -2382,7 +2173,7 @@ function getSongTask(dev, cfg) {
     return r.data || {};
 }
 
-/** 上报 song-duration。返回 { status, body, headers, ts }。 */
+/** 返回 { status, body, headers, ts }。 */
 function reportDuration(dev, durMs, cfg) {
     const ce = devCe(dev);
     const ts = String(Date.now());
@@ -2409,7 +2200,7 @@ function receiveSongRewards(dev, cfg, label) {
     for (let i = 0; i < tasks.length; i += 1) {
         const t = tasks[i];
         if (!t || t.id === undefined) continue;
-        if (Number(t.status) === 2) continue; // 2 = 已领取
+        if (Number(t.status) === 2) continue; // 状态值 2 表示已领取。
         const r = callApi(dev, cfg, 'POST', '/act-jbzx/receive-task-rewards/v2.0', { taskId: t.id });
         const code = apiCode(r.data);
         if (code === '000000') {
@@ -2417,7 +2208,6 @@ function receiveSongRewards(dev, cfg, label) {
             gained += n;
             lines.push('[' + label + '] ' + t.id + ': 领取 +' + n + ' 音符');
         } else if (code === '200002') {
-            // 已领，静默
         } else {
             failed += 1;
             lines.push('[' + label + '] ' + t.id + ': FAIL ' + code + ' ' + apiInfo(r.data));
@@ -2482,7 +2272,6 @@ async function runDevice(dev, cfg, label, started) {
 
     let id;
     try {
-        // 联动账号在这里会**先自救一次**（见 ensureIdentity）
         id = ensureIdentity(cfg, dev, 0);
         lines.push('[' + label + '] 身份: uid=' + mask(id.uid, 6, 4)
             + (id.nick ? (' nick=' + id.nick) : ''));
@@ -2511,8 +2300,7 @@ async function runDevice(dev, cfg, label, started) {
         progress(label, 'login-access OK');
     }
 
-    // 所有需要 mgSign 的写操作都先跑完，再进入 await/随机间隔；
-    // 这样长任务不会在签名中途撞上执行边界。
+// 需 mgSign 的写操作在首次 await 前完成，避免执行边界中断签名。
     progress(label, '听歌补报/领奖: 检查中');
     const top = topupSongtime(dev, cfg, label);
     if (!top.ok) markFail();
@@ -2610,8 +2398,7 @@ async function runDevice(dev, cfg, label, started) {
 function logLines(lines) {
     for (let i = 0; i < lines.length; i += 1) {
         const line = lines[i];
-        // 注意：「daily 完成：…失败 0」不是失败；只有 FAIL/异常/身份校验失败，
-        // 或「失败 1/2…」这种非零计数才走 fail。否则成功汇总会被日志页染红。
+// 汇总文案中的“失败 0”不代表失败；仅异常、身份校验失败或非零失败计数使用 error 级别。
         const nonZeroFail = /失败\s*(?:账号|数)?\s*[=:：]?\s*[1-9]\d*/.test(line);
         if (/FAIL|异常|身份校验失败|补报失败/.test(line) || nonZeroFail) fail(line);
         else if (/OK|领取|无需补报|已完成/.test(line)) success(line);
@@ -2621,9 +2408,7 @@ function logLines(lines) {
 
 async function runDaily() {
     const started = Date.now();
-    // ⓪ 先跟云盘对一次账号（禁用的跳过）。**只为「云盘新增的号自动跟上」**：
-    //   已有身份的账号一次请求都不发（见 syncFromMcloud），所以这不是额外的网络负担。
-    //   读不到云盘账号时它自己降级成一行提示，**不会**让 daily 失败。
+// daily 同步云盘新增账号；已有身份不发请求，云盘不可读仅告警，不使任务失败。
     let linkLines = [];
     try {
         const linked = syncFromMcloud();
@@ -2632,7 +2417,7 @@ async function runDaily() {
     } catch (e) {
         warn('[mgmusic] 云盘同步异常（不影响本趟）：' + (e && e.message ? e.message : e));
     }
-    const cfg = loadConfig(); // 同步可能改了 devices ⇒ 重读
+    const cfg = loadConfig(); // 同步可能改变 devices，随后重读配置。
     if (!cfg.devices.length) {
         const line = '[mgmusic] 未配置 devices，跳过';
         warn(line);
@@ -2687,8 +2472,7 @@ async function runDaily() {
         + ' · 完成 ' + done + '/' + total
         + ' · 领取 +' + claimed
         + (failedDevices > 0 ? (' · 失败 ' + failedDevices) : '');
-    // ⚠ 这一行**不**回写任务摘要（见文件头第 5 条的说明）：任务表只放名字/计划/预算/状态，
-    // 每次跑的数字在「运行记录」和日志里，混进任务行会被当成日志。
+// 不写任务摘要；运行数字属于日志与运行记录。
 
     if (failedDevices > 0) {
         const err = /** @type {Error & {lines?: string[]}} */ (new Error(failedDevices + '/' + cfg.devices.length + ' 个账号失败'));
@@ -2837,8 +2621,7 @@ function reportAll(ms) {
 function selftest() {
     const got = mgSign([utf8('hello')], DEFAULT_CERT_PREFIX);
     const want = '0B646EAD2072F5A932D2F0A742BE72ED';
-    // 云盘联动这一层**不联网**也要能自检：账号表读不读得到、每条 auth 能不能解出手机号。
-    // 这两项绿了但账号还是跑不动，才需要怀疑换票那两发的上游行为。
+// 联动自检只验证本地账号表与 auth 解析；失败时再检查上游换票。
     let link = { available: false, count: 0, parsed: 0, reason: '', file: mcloudStoreFile() };
     try {
         const accounts = readMcloudAccounts();
@@ -2850,15 +2633,14 @@ function selftest() {
     } catch (e) {
         link.reason = (e && e.message) ? e.message : String(e);
     }
-    // 配置这一层也要能自检：文件在不在、schema 版本、几个设备、权限是不是 0600。
-    // 不看内容（里面有 ce/cookie），只给计数与形状。
+// 配置自检只报告路径、schema、设备数量与权限，不输出 ce/cookie。
     const cfgPath = configFilePath();
     const conf = { path: cfgPath, exists: fileExists(cfgPath), schema_version: null, devices: 0, mode: '', readable: false, error: '' };
     if (conf.exists) {
         try {
             const st = statSync(cfgPath);
             conf.mode = (st.mode & 0o777).toString(8);
-        } catch (e) { /* 读不到 mode 就不显示 */ }
+        } catch (e) {  }
         try {
             const raw = JSON.parse(readFileSync(cfgPath, 'utf8'));
             conf.schema_version = (raw && raw.schema_version !== undefined) ? raw.schema_version : null;
@@ -2878,7 +2660,6 @@ function selftest() {
     };
 }
 
-// ──────────────────────────────────────────────────────────── 配置读写 / 路由
 
 function validateConfig(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
@@ -2889,7 +2670,7 @@ function validateConfig(input) {
     if (input.comment !== undefined && (typeof input.comment !== 'object' || Array.isArray(input.comment))) {
         throw new Error('comment 必须是对象');
     }
-    delete cfg.app_import; // 已删除的功能：老配置/老界面带上来的字段一律丢掉，别留在 state 里
+    delete cfg.app_import; // 废弃字段在写回前移除，防止旧界面字段重新进入配置。
     cfg.comment = Object.assign({}, DEFAULTS.comment, input.comment || {});
     cfg.comment.enabled = cfg.comment.enabled === undefined ? true : !!cfg.comment.enabled;
     cfg.comment.song_id = String(cfg.comment.song_id || '').trim();
@@ -2912,7 +2693,7 @@ function validateConfig(input) {
         throw new Error('comment.extra 必须是对象');
     }
     cfg.topup_min = clampInt(cfg.topup_min, 0, 1440, DEFAULTS.topup_min);
-    delete cfg.readonly; // 旧配置里的 readonly 字段直接忽略
+    delete cfg.readonly; // readonly 已废弃，写入时忽略。
     cfg.report_ms = clampInt(cfg.report_ms, 1000, 6 * 3600 * 1000, DEFAULTS.report_ms);
     cfg.timeout_ms = clampInt(cfg.timeout_ms, 1000, 60000, DEFAULTS.timeout_ms);
     if (input.task_interval !== undefined && (typeof input.task_interval !== 'object' || Array.isArray(input.task_interval))) {
@@ -2922,13 +2703,12 @@ function validateConfig(input) {
     cfg.task_interval.min_ms = clampInt(cfg.task_interval.min_ms, 0, 15000, DEFAULTS.task_interval.min_ms);
     cfg.task_interval.max_ms = clampInt(cfg.task_interval.max_ms, 0, 15000, DEFAULTS.task_interval.max_ms);
     if (cfg.task_interval.max_ms < cfg.task_interval.min_ms) cfg.task_interval.max_ms = cfg.task_interval.min_ms;
-    // 云盘联动的禁用名单：只留非空字符串、去重。
-    // ⚠ 漏传时**沿用现值**：这个接口是整份替换，旧的界面/脚本不该把用户禁用的号放回来。
+    // 整份替换时漏传 link_disabled 则沿用现值，避免旧界面重新启用禁用账号。
     let skipList = input.link_disabled;
     if (skipList === undefined) {
         let prev = {};
         try {
-            prev = loadConfig(); // 同一份文件：漏传时沿用现值
+            prev = loadConfig(); // 整份替换时漏传 task_interval 则沿用现值。
         } catch (e) {
             prev = {};
         }
@@ -2982,11 +2762,8 @@ function parseBody(req) {
     }
 }
 
-// ──────────────────────────────────────────────────────────── 注册（0.4.x 契约）
 
-// 加载期第一步：拿到自己的数据目录 → 跑一次性迁移（0.6.x 的 state 配置 → 唯一的那份 config.json）。
-// 迁移幂等（标记 mgmusic.migration_v1）；失败只 warn，绝不让插件加载挂掉 —— 配置读不出来时
-// loadConfig() 会给出带路径的明确报错，比「插件加载失败」好查。
+// 加载期初始化数据目录并执行幂等迁移；迁移失败仅告警，配置错误由后续接口报告。
 try {
     await initDataDir();
     await migrateConfigOnce();
@@ -2995,22 +2772,16 @@ try {
         + (e && e.message ? e.message : e));
 }
 
-// 侧栏一格（老 register_nav({label, icon})；0.4.x 没有 icon 字段）。
+// 侧栏不注册 icon；0.4.x 契约无该字段。
 await host.sidebar({ title: '咪咕音乐', order: 80 });
 
-// ──────────────────────────────────────────────────────────── 路由（0.4.x：一个分发器）
-//
-// 老面板是 register_route(path, method, fn, opts) 一条一条注册；新面板只有一个
-// register_web(evt => …)，宿主把 /plugins/mgmusic/** 里没命中静态文件的请求都交给它。
-// 分发键 = method + ' ' + evt.rel（rel 是 /plugins/mgmusic/ 之后那段，例如 'api/config'）。
-// **URL 与 JSON 载荷形状与老面板一致**，前端不用改。
-// ⚠ 必须在注册路由**之前**跑：`plugin_data_dir()` 是 async，而后面所有联动读盘
-// 都是同步的（和老代码的同步步骤机风格一致）⇒ 加载期算一次、缓存住。
+// 单一 register_web 按 method + evt.rel 分发；URL 与 JSON 载荷保持既有契约。
+// 数据目录必须在注册路由前初始化：plugin_data_dir 异步，后续联动读写为同步。
 await initMcloudStore();
 
 const WEB_ROUTES = {
     'GET api/config': function () {
-        // 配置读不出来（坏 JSON）时也把路径带上：界面要能告诉人去修哪个文件。
+        // 坏 JSON 错误携带配置路径，便于定位。
         let cfg = null;
         let error = '';
         try {
@@ -3018,8 +2789,7 @@ const WEB_ROUTES = {
         } catch (e) {
             error = (e && e.message) ? e.message : String(e);
         }
-        // `link` 只是给界面看的摘要（**加字段、不改旧字段**）：云盘账号表读不读得到、
-        // 有几条、禁用了哪几个。真正的清单在 GET api/link。
+// status 的 link 字段仅追加摘要，兼容旧字段；完整清单由 GET api/link 提供。
         let link = { available: false, count: 0, reason: '' };
         try {
             const accounts = readMcloudAccounts();
@@ -3040,14 +2810,12 @@ const WEB_ROUTES = {
     'POST api/config': function (req) {
         const body = parseBody(req);
         const input = body && body.config ? body.config : body;
-        // ⚠ 整份替换语义：漏 `devices` 会被当成「把账号全删了」（老面板也是这个语义，
-        // 但这是**静默丢账号**，代价太大）。宁可报错让人带上 devices。
+// 整份替换接口要求显式 devices；漏传会被解释为删除全部账号。
         if (!input || typeof input !== 'object' || !Object.prototype.hasOwnProperty.call(input, 'devices')) {
             throw new Error('config.devices 必须给：这个接口是整份替换，只改某一项也要带上现有的 devices，'
                 + '否则等于把账号全删了');
         }
         const cfg = saveConfig(input);
-        // 写的是唯一那份 config.json：面板「插件 → 配置」页刷新一下看到的就是它。
         return json(200, {
             ok: true,
             config: cfg,
@@ -3063,17 +2831,15 @@ const WEB_ROUTES = {
         const body = parseBody(req);
         return json(200, loginWithCode(body.msisdn, body.code));
     },
-    // 手贴 auth —— **降级成兜底**（云盘插件没装、或联动里禁用了这个号时用）。
-    // 逻辑一行没改；主路径是下面的 api/link/sync。
+// 手贴云盘 auth 仅作云盘不可用或联动禁用时的手动路径；主路径为 api/link/sync。
     'POST api/cloud-auth': function (req) {
         const body = parseBody(req);
         return json(200, importMcloudAuth(body.auth, body.label));
     },
-    // 云盘账号清单（每条的 linked / disabled / broken 判据都在这里）。
     'GET api/link': function () {
         return json(200, linkReport());
     },
-    // 禁用 / 启用某一条：`{id, disabled:true|false}`。**只改名单，不碰 devices**。
+    // 禁用/启用只修改 link_disabled，不修改 devices。
     'POST api/link': function (req) {
         const body = parseBody(req);
         const id = String((body && body.id) || '').trim();
@@ -3081,12 +2847,11 @@ const WEB_ROUTES = {
         const disabled = body && body.disabled !== undefined ? !!body.disabled : true;
         return json(200, setLinkDisabled(id, disabled));
     },
-    // 同步：把云盘账号变成咪咕账号（禁用的跳过）。幂等 —— 再点一次是 0 新建。
+    // 同步幂等；禁用账号跳过，重复同步不新建。
     'POST api/link/sync': function () {
         return json(200, syncFromMcloud());
     },
-    // 删账号：`{uid | index, disable_link?}`。联动来的号默认**同时**从云盘联动里摘掉，
-    // 否则下一次同步（含每日任务里那次）会按云盘再建一台 —— 用户看到的就是「删不掉」。
+// 删除联动账号默认同时禁用联动，防止后续同步重建。
     'POST api/remove': function (req) {
         const body = parseBody(req);
         return json(200, removeDevice(body));
@@ -3098,9 +2863,7 @@ const WEB_ROUTES = {
         const body = parseBody(req);
         return json(200, statusAll(body.uid || body.label || ''));
     },
-    // 兼容保留。⚠ 新面板 WebUI 请求的预算是 30s，120s 的 daily 打这里会被砍在半路
-    // （任务本身幂等，被砍不会写坏，但看不到结果）。界面上的「立即跑一次」请打
-    // 面板任务接口 POST /api/tasks/mgmusic/daily/run —— 那条走调度器，预算 120s。
+// 兼容 /run 仍受 WebUI 30 秒预算限制；界面 daily 必须走面板 120 秒任务接口。
     'POST api/run': async function () {
         return json(200, await runDaily());
     },
@@ -3132,32 +2895,19 @@ await host.register_web(async function (evt) {
     return route(fn)(evt);
 });
 
-// 定时任务。老写法把 summary 塞在 opts 里（{budget_ms, summary}）；新面板 register_cron 的
-// opts 只认 params / lead_ms（多传会被拒）。cron 是 6 段（带秒）写法，和 v0.3.4 完全一致。
+// register_cron 只接受 params/lead_ms；cron 为含秒的 6 段表达式。
 await host.register_cron('daily', '0 5 0,12,22 * * *', 120000);
-//
-// ⚠ 0.4.x 的 register_cron **只登记调度，不绑函数**（老面板第三个参数就是函数）。
-// 宿主派发时按**任务名**去 __handlers 里找 handler（engine.rs 的 __dispatch），
-// 找不到就抛「没有这个 handler: daily」—— 实测每一拍都失败（duration 0.0s）。
-// 所以定时任务必须再补一个**同名** handler；名字不同就等于没绑。
+// register_cron 不绑定函数；必须注册同名 handler，否则调度器派发失败。
 await host.register_handler('daily', function () {
     return runDaily();
 });
-//
-// 摘要一律不写（连描述型也不写）：任务表保持和 mcloud 那几条一样干净。
-// 顺带记一条坑：`set_job_summary` **不能在加载期 await** —— `Cmd::Load` 同步 await 插件加载，
-// register_cron 的消息要等加载返回才被调度器消费，此刻调用会抛「没有这个任务: mgmusic/daily」
-// 并把整个插件加载搞挂（实测踩到过）。真要用它也请等第一次运行。
+// 不写任务摘要，任务表仅保留名称、计划、预算与状态。
+// 加载期不得 await set_job_summary：此时任务尚未入调度器，会抛错并阻断加载；如需摘要应在首次运行时写。
 
-// ⚠ **只登记一条任务**（用户 2026-11-13 指出：「咪咕音乐应该只有一个每日任务才对」）。
-//
-// 老版（v0.3.4）除了 daily 还 register_handler('sign'/'comment'/'report')，那在新面板里会
-// 各变成任务页上的一行「手动任务」—— 于是插件有 4 行，而其中三行本来只是按钮。
-// 现在这三个动作只走插件自己的 HTTP 路由（界面的「签到 / 评论 / 补报」就是打
-// POST /plugins/mgmusic/api/{sign,comment,report}），任务表里保持**只有 daily 一条**。
-// 代价：不能在面板「任务」页手动派发这三件事 —— 要手动就去插件页点按钮（那本来就是入口）。
+// 仅注册 daily 一条任务；sign/comment/report 只走 HTTP 路由。
+// 额外 handler 会显示为手动任务；三个动作保留插件页入口，不占任务表。
 
-// ── 加载日志（老版的启动自述；配置来源换成唯一的那份 config.json）。
+// 加载日志只记录实际配置路径。
 try {
     const cfg = loadConfig();
     info(PLUGIN + ' v' + VERSION + ' 已加载：' + cfg.devices.length

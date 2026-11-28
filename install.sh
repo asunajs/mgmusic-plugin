@@ -1,16 +1,13 @@
 #!/usr/bin/env bash
-# 把 mgmusic 安装到一个面板实例的插件目录（LLRT 版，新面板）。
+# 将 mgmusic 构建产物安装到面板实例的插件目录。
+# 仓库名与发布包名为 mgmusic-plugin；面板注册名为 mgmusic。
 #
-# 仓库/发布包名叫 mgmusic-plugin；面板里注册的插件名是 mgmusic。
-# 默认目录是 macOS 安装版：
+# macOS 默认目录（本机示例）：
 #   PLUGINS_DIR     = ~/Library/Application Support/plugin-panel/plugins
 #   PLUGIN_DATA_DIR = ~/Library/Application Support/plugin-panel/data/plugin-data
 #
-# 其他部署方式直接覆盖环境变量：
-#   PLUGINS_DIR=/opt/panel/plugins PLUGIN_DATA_DIR=/opt/panel/plugin-data ./install.sh
-#
-# ⚠ 装的是 `dist/panel-llrt/`（`npm run build` 的产物），不是仓库源码目录。
-#    旧面板（0.3.x / QuickJS）那套布局已经不再支持，仓库里也不保留。
+# 其他部署方式可覆盖 PLUGINS_DIR 与 PLUGIN_DATA_DIR。
+# 安装 dist/panel-llrt/ 产物，不安装仓库源码；旧版 QuickJS 布局不受支持。
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"

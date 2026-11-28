@@ -1,49 +1,26 @@
-// 咪咕音乐插件页的界面逻辑（面板 0.4.x）。
-//
-// # 这份和老面板（0.3.x）的 app.js 是什么关系
-//
-// 流程、文案、信息密度**照抄**：账号卡片、短信登录（发码 → 60 秒重发倒计时 → 校验）、
-// 四个动作（daily / 签到 / 评论 / 补报）、状态查询、设置（含折叠的高级项）、输出区。
-// 变的是三件事，都在契约里写着（/tmp/mgmusic-port-contract.md）：
-//
-//   ① **接口路径与载荷一个字节没改**：全部还是 /plugins/mgmusic/api/<name>，
-//      POST 带 content-type: application/json、body 就是原来的 JSON。插件侧按 evt.rel 分发。
-//   ② **「立即跑一次」打面板的任务接口**，不再打插件的 /run：
-//      面板给插件界面的请求预算是 30 秒（WEBUI_BUDGET_MS），daily 要跑一两分钟；
-//      而且任务在跑时插件界面请求会被 502「正忙」挡掉 —— 同步跑必然失败。
-//      现在：POST /api/tasks/mgmusic/daily/run（立即回 run_id），再轮询
-//      GET /api/runs?plugin=mgmusic&task=daily&limit=1 看这一趟真跑完没有。
-//      插件的 /run 路由还在，只作兼容保留，界面不碰它。
-//   ③ 控件换成面板的组件（<p-button> <p-field> <p-number> <p-select> <p-dialog> <p-empty>），
-//      颜色一律走 token —— 两个主题自动跟着面板走。
-//
-// # 三条老约定（保留，别破坏）
-//
-//   · 账号不让用户手填 devices/uid/ce 的原始 JSON，只走短信登录；
-//   · 删账号前要问一句，而且说清「只删本面板里的凭证，不注销咪咕账号」；
-//   · 每个动作都要有「进行中 / 成功 / 失败」三种回话 —— 老版靠 withBusy + setState，
-//     这里一样，只是失败文案里带上了「为什么」（超时 / 502 正忙 / 插件没加载）。
+// mgmusic WebUI。
+// 账号凭据由短信登录或云盘联动维护，不提供原始 JSON 编辑。
+// 长任务走面板任务接口：WebUI 请求预算 30 秒，daily 可运行约 2 分钟且与 cron 共用 busy 锁。
+// 删除账号必须确认仅删除本地凭证；所有动作反馈进行中、成功或失败。
 
 'use strict';
 
-// 页面版本号：和 style.css 里的 --style-ver 一起人工递增。
-// ?diag=1 的自检块读它 —— 用来分辨「CSS 是新的、JS 还是旧的」这种半新半旧状态。
+// appVer 与 style.css 的 --style-ver 需同步递增；?diag=1 用于识别混合版本。
 document.documentElement.dataset.appVer = '4';
 
-/** 插件自己的接口（和老面板一字不差）。 */
 const API = '/plugins/mgmusic/api';
 
-/** 面板任务接口里的两段：插件名 + 任务名（插件 register_cron('daily', …) 的那个名字）。 */
+// 面板任务路由使用插件 id 与 daily 任务名。
 const PLUGIN = 'mgmusic';
 const TASK_DAILY = 'daily';
 
-/** 插件界面请求的面板预算（src/web.rs 的 WEBUI_BUDGET_MS = 30s）。留 2 秒给网络。 */
+// WebUI 请求预算 30 秒，额外留 2 秒网络余量。
 const WEBUI_TIMEOUT_MS = 32000;
 
-/** 「立即跑一次」最多等多久（等不到就说「还没跑完」，绝不假装成功）。 */
+// 等待上限 120 秒；超时返回未完成，不显示成功。
 const RUN_WAIT_MAX_MS = 120000;
 
-/** 取元素。@type {(id: string) => PanelEl} —— 面板控件把常用成员挂在自身上（types/panel-ui.d.ts）。 */
+/** @type {(id: string) => PanelEl} */
 const $ = (id) => /** @type {PanelEl} */ (document.getElementById(id));
 
 const S = {
@@ -54,7 +31,6 @@ const S = {
   running: false,
 };
 
-// ──────────────────────────────────────────────────────────── 小工具
 
 function clone(v) {
   return JSON.parse(JSON.stringify(v));
@@ -66,12 +42,8 @@ function clampInt(v, min, max, fallback) {
   return Math.max(min, Math.min(max, n));
 }
 
-// 掩码/提示/忙碌态统一走面板 PanelUI（第 246 轮收口）。
 
-/**
- * 顶部那个状态徽章。tone 用面板的徽章变体：idle / ok / warn / err / accent。
- * （老版写的是 badge success / failed —— 0.4.0 里叫 ok / err，两套都认，用新的。）
- */
+/** 顶部状态徽章 tone 取值 idle/ok/warn/err/accent。 */
 function setState(tone, text) {
   const el = $('state');
   if (!el) return;
@@ -79,7 +51,6 @@ function setState(tone, text) {
   el.textContent = text;
 }
 
-/** 运行区的那个小徽章（「空闲 / 执行中 / 完成」），和顶栏状态是两件事。 */
 function setRunBadge(tone, text) {
   const el = $('run-badge');
   if (!el) return;
@@ -96,31 +67,15 @@ function showLines(lines) {
   show(Array.isArray(lines) ? lines.join('\n') : String(lines || ''));
 }
 
-/** 行内提示：空就是空（.hint 有 min-height，不会跳）；错误加 .hint-err。 */
+// 提示文本为空时保留占位高度；错误使用 .hint-err。
 function setHint(id, kind, text) {
-  PanelUI.hint($(id), text, kind);   // 只负责「写到哪个元素」，上色/清空交给面板
+  PanelUI.hint($(id), text, kind);
 }
 
-// 按钮文字/禁用不再自己管：`<p-button>` 的内层按钮交给 PanelUI.busy（第 246 轮收口）。
 
-// ──────────────────────────────────────────────────────────── 网络
 
-/**
- * 一次请求。三件事在这里统一做完，别在每个动作里各写一遍：
- *
- *   ① **超时**：插件界面的请求面板最多给 30 秒，超时后浏览器那头会一直挂着
- *      （看起来就是「点了没反应」）。这里用 AbortController 在 32 秒时自己断掉。
- *   ② **非 JSON 的响应**：502「正忙」、403 少了 x-panel 头，回来的都是纯文本；
- *      不解析就给用户看，否则只剩一句「失败」。
- *   ③ **插件自己的错误形状**：{ok:false, error, lines} 里的 lines 是给人看的逐条结果，
- *      挂到 error 上带给 showLines（老版就是这么用的）。
- */
-/**
- * 调插件后端。传输层用面板的 `PanelUI.api`（超时 / JSON / 后端 error+ref 都在面板一处），
- * 这里只补本页自己的语义：
- *   · 502 = 插件正忙 / 这一趟超时 —— 单独给人话
- *   · 2xx 但 `ok:false` = 业务失败，且要把 `lines`（逐条结果）挂到 error 上给 showLines
- */
+// 请求统一处理超时与非 JSON 错误；业务响应的 lines 附加到 Error 供输出区显示。
+// PanelUI.api 处理传输；本层将 502/超时转为可读错误，并保留业务 lines。
 async function request(url, opts) {
   const options = opts || {};
   const timeout = options.timeout === undefined ? WEBUI_TIMEOUT_MS : options.timeout;
@@ -153,17 +108,15 @@ async function request(url, opts) {
   }
 }
 
-/** 调插件自己的接口（/plugins/mgmusic/api/*）。 */
 function call(path, opts) {
   return request(API + path, opts);
 }
 
-/** 调插件的**写**接口（要带 x-panel: 1）。 */
+// 写请求必须带 x-panel: 1。
 function post(path, body) {
   return call(path, { method: 'POST', write: true, body: body === undefined ? {} : body });
 }
 
-// ──────────────────────────────────────────────────────────── 账号渲染
 
 function devices() {
   return S.config && Array.isArray(S.config.devices) ? S.config.devices : [];
@@ -183,12 +136,11 @@ function sourceLabel(dev) {
   return '短信登录';
 }
 
-/** 这台账号是不是「跟着云盘走」的（联动建的 / 手贴云盘 auth 建的）。 */
 function isLinked(dev) {
   return String((dev && dev.source) || '') === 'mcloud-auth' || !!(dev && dev.mcloudId);
 }
 
-/** 这台账号在联动名单里的键：mcloudId + 手机号（后端 `deviceLinkKeys` 的同一口径）。 */
+// 联动键使用 mcloudId 与手机号，与后端 deviceLinkKeys 一致。
 function devLinkKeys(dev) {
   const out = [];
   const id = String((dev && dev.mcloudId) || '').trim();
@@ -198,19 +150,18 @@ function devLinkKeys(dev) {
   return out;
 }
 
-/** 联动名单（config.link_disabled）。**只看配置**：云盘读不到也要答得出来。 */
+// 禁用名单只读 config.link_disabled，云盘不可读时仍可判断。
 function linkDisabledKeys() {
   const raw = S.config && S.config.link_disabled;
   return Array.isArray(raw) ? raw.map((x) => String(x || '').trim()).filter(Boolean) : [];
 }
 
-/** 这台账号的云盘联动被禁用了没有。 */
 function isDevLinkDisabled(dev) {
   const list = linkDisabledKeys();
   return devLinkKeys(dev).some((k) => list.indexOf(k) >= 0);
 }
 
-/** 一个 <p-button>，size="sm"。自定义元素建出来就已经被 /ui.js 注册过了，直接 append。 */
+// 创建 size=sm 的 p-button；/ui.js 已注册自定义元素。
 function smallButton(text, variant, onClick) {
   const b = document.createElement('p-button');
   b.setAttribute('size', 'sm');
@@ -241,13 +192,12 @@ function renderAccounts() {
     title.className = 'acct-title';
     const name = document.createElement('strong');
     name.textContent = deviceLabel(dev, index);
-    // 来源用面板的徽章（.badge.accent），和顶栏的状态徽章是同一个东西
     const source = document.createElement('span');
     source.className = 'badge accent';
     source.textContent = sourceLabel(dev);
     title.appendChild(name);
     title.appendChild(source);
-    // 联动被禁用时得看得见：否则用户以为它还在跟云盘续期，或者以为禁用没生效
+    // 禁用状态必须可见，避免误认为仍在跟随云盘续期。
     if (isLinked(dev) && isDevLinkDisabled(dev)) {
       const off = document.createElement('span');
       off.className = 'badge warn';
@@ -294,7 +244,6 @@ function renderAccounts() {
   });
 }
 
-// ──────────────────────────────────────────────────────────── 设置渲染
 
 function fillSettings() {
   const cfg = S.config || {};
@@ -325,7 +274,7 @@ async function loadAll() {
   try {
     const data = await call('/config');
     S.config = data.config || {};
-    // 唯一那份配置文件在哪 —— 面板「插件 → 配置」表单写的就是它
+    // 配置路径与面板表单写入的唯一文件一致。
     if (data.config_path) S.configPath = data.config_path;
     renderAll();
     setState('ok', '已连接');
@@ -336,7 +285,7 @@ async function loadAll() {
   }
 }
 
-/** 写回整份配置。载荷形状和老面板一样：body 就是 config 对象本身（不是 {config: …}）。 */
+// 配置接口载荷为完整 config 对象，不是 {config: ...}。
 async function saveConfigObject(cfg) {
   const data = await call('/config', { method: 'POST', write: true, body: cfg });
   S.config = data.config || {};
@@ -345,12 +294,9 @@ async function saveConfigObject(cfg) {
   return data.config;
 }
 
-/**
- * 把一个动作用「禁用 → 换文字 → 跑 → 还原」包起来，并统一把失败写进输出区。
- * 老版的 withBusy 就是这个；这里多了一步 setRunBadge，让「在跑」看得见。
- */
+// 动作期间禁用按钮、更新文案与运行徽章；失败统一写入输出区。
 async function withBusy(btn, busyText, fn) {
-  PanelUI.busy(btn, true, busyText);   // 禁用 + 换字，恢复时还原原文案
+  PanelUI.busy(btn, true, busyText);
   try {
     return await fn();
   } catch (e) {
@@ -363,7 +309,6 @@ async function withBusy(btn, busyText, fn) {
   }
 }
 
-// ──────────────────────────────────────────────────────────── 短信登录
 
 function resetSendState() {
   $('login-phone-code').stopResend();
@@ -371,7 +316,7 @@ function resetSendState() {
 }
 
 function openLoginDialog() {
-  // 每次「添加账号」都从干净状态开始：上一位账号的 60 秒倒计时不能带过来。
+  // 打开添加账号时重置短信倒计时，避免上一手机号状态串用。
   const sms = $('login-phone-code');
   S.sending = false;
   S.sendPhone = '';
@@ -473,16 +418,10 @@ async function doCloudLogin() {
 }
 
 
-// ──────────────────────────────────────────────────────────── 云盘联动
-//
-// 用户口径（2026-11-17）：「咪咕能利用云盘的配置生成账号，并且账号直接从云盘那拿」；
-// 「禁用就是跳过该账号从 mcloud 联动」。
-//
-// 三件事：清单（GET /link）、同步（POST /link/sync）、禁用/启用（POST /link）。
-// ⚠ 「禁用」**只跳过联动**，不删咪咕里已有的账号 —— 所以按钮文案是「禁用 / 启用」，
-//   而不是「删除」。
+// 联动操作：GET /link、POST /link/sync、POST /link。
+// 禁用只跳过联动，不删除已有账号；界面不得将其表述为删除。
 
-/** 渲染弹窗里那张「云盘账号」清单。读不到就说清为什么（云盘插件没装 / 没账号）。 */
+// 云盘清单需显示读取失败原因，不能渲染为空账号。
 async function renderLinkList() {
   const list = $('link-list');
   const empty = $('link-empty');
@@ -552,9 +491,7 @@ async function renderLinkList() {
   });
 }
 
-/** 一键把云盘账号同步成咪咕账号（禁用的会被跳过；幂等）。
- *  btn 由调用方给：首页那个「从云盘同步」和弹窗里的「同步全部」是两个按钮，
- *  忙碌态要落在被点的那个上（不然用户点了弹窗里的，首页那个在转圈）。 */
+// 同步使用调用方按钮显示忙碌态，避免首页与弹窗按钮状态串用。
 async function doLinkSync(btn) {
   const target = btn || $('link-sync');
   return withBusy(target, '同步中…', async () => {
@@ -574,7 +511,7 @@ async function doLinkSync(btn) {
   });
 }
 
-/** 禁用 / 启用某一条云盘账号（只改联动名单，**不删**咪咕里已有的账号）。 */
+// 禁用/启用只改联动名单，不删除已有账号。
 async function doLinkToggle(id, disabled) {
   try {
     await call('/link', { method: 'POST', write: true, body: { id: id, disabled: disabled } });
@@ -588,7 +525,6 @@ async function doLinkToggle(id, disabled) {
   }
 }
 
-/** 打开「云盘联动」清单（首页账号那一行的按钮）。 */
 function openLinkDialog() {
   $('link-dialog').setAttribute('open', '');
   setHint('link-hint', '', '正在读云盘账号…');
@@ -598,26 +534,24 @@ function openLinkDialog() {
 function closeLinkDialog() {
   $('link-dialog').removeAttribute('open');
 }
-// ──────────────────────────────────────────────────────────── 单账号设置
 
 function openAccountDialog(index) {
   const dev = devices()[index];
   if (!dev) return;
   S.editing = index;
   const dlg = $('account-dialog');
-  // <p-dialog> 的标题是建元素时从 title 属性读的，之后要改就改里面那个 span。
+  // p-dialog 标题在创建时读取 title 属性；后续修改内部 span。
   const head = dlg.querySelector('.dialog-head span');
   if (head) head.textContent = '账号设置 · ' + deviceLabel(dev, index);
   $('account-label').value = dev.label || '';
   $('account-topup').value = dev.topup_min === undefined
     ? ((S.config && S.config.topup_min) || 0)
     : dev.topup_min;
-  // 云盘联动开关：只对联动来的号显示（短信登录的号没有「跟不跟云盘」这回事）
+  // 联动开关仅对云盘来源账号显示。
   const linked = isLinked(dev);
   const disabled = linked && isDevLinkDisabled(dev);
   $('account-link-row').hidden = !linked;
-  // ⚠ <p-switch> 的 value 是布尔（setter 里 `!!v`），但类型契约写的是 string —
-  //   传 'on' / '' 两边都成立，别传 true/false（tsc --checkJs 会红）。
+// p-switch 运行时值为布尔，类型契约为 string；传 'on'/'' 可同时满足，true/false 会导致类型检查失败。
   $('account-follow').value = (linked && !disabled) ? 'on' : '';
   setHint('account-link-hint', disabled ? 'warn' : '', linked
     ? (disabled
@@ -645,8 +579,7 @@ async function saveAccount() {
   const target = cfg.devices[S.editing];
   target.label = ($('account-label').value || '').trim();
   target.topup_min = clampInt($('account-topup').value, 0, 1440, 0);
-  // 联动开关：只对联动来的号有意义。关掉 = 把它加进 link_disabled（等价于清单里的「禁用」），
-  // 打开 = 从名单里删掉它所有的键（mcloudId + 手机号，漏一个就还会跳过）。
+// 开关关闭时加入全部联动键，打开时删除全部键，避免部分禁用。
   const linked = isLinked(dev);
   const follow = !!$('account-follow').value;
   if (linked) {
@@ -664,7 +597,7 @@ async function saveAccount() {
   try {
     await saveConfigObject(cfg);
     closeAccountDialog();
-    // 回话写在账号区（用户点的是账号卡上的「设置」），别落到下面「设置」卡里
+    // 账号操作反馈写入账号区，与触发按钮保持同一上下文。
     setHint('accounts-hint', '', '账号设置已保存'
       + (linked && !follow ? '；这个号已停止跟随云盘' : ''));
   } catch (e) {
@@ -679,11 +612,8 @@ async function removeAccount(index) {
   if (!dev) return;
   const name = deviceLabel(dev, index);
   const linked = isLinked(dev);
-  // 确认走面板的弹窗（PanelUI.confirm，/ui.js 提供），不用浏览器原生 confirm：
-  // 原生框是另一个窗口、和面板长得完全不一样，iframe 里还可能被拦。
-  //
-  // ⚠ 联动来的号必须说清「会同时禁止联动」：只删本地凭证的话，云盘那条账号还在，
-  //   下一次同步（每日任务里也会同步一次）就会把它原样加回来 —— 用户看到的是「删不掉」。
+// 确认使用 PanelUI.confirm；原生 confirm 在 iframe 中可能被拦截且与面板样式不一致。
+// 删除联动账号会同时禁用联动，否则下次同步重建。
   const ok = await PanelUI.confirm({
     text: linked
       ? '删除账号「' + name + '」？它来自移动云盘：删除时会同时禁止它再从云盘同步，'
@@ -695,7 +625,7 @@ async function removeAccount(index) {
   });
   if (!ok) return;
   try {
-    // 删 + 禁用联动在后端一次做完（同一份 cfg、一次落盘），不在这里 splice 再写整份配置
+    // 删除与禁用由后端一次落盘；前端不得先 splice 再整份写配置。
     const data = await post('/remove', { uid: String(dev.uid || ''), index: index });
     await loadAll();
     setHint('accounts-hint', '', data.disable_link && data.linked
@@ -706,7 +636,6 @@ async function removeAccount(index) {
   }
 }
 
-// ──────────────────────────────────────────────────────────── 设置保存
 
 async function saveSettings() {
   const cfg = clone(S.config || {});
@@ -729,8 +658,7 @@ async function saveSettings() {
   setHint('settings-hint', '', '保存中…');
   try {
     await saveConfigObject(cfg);
-    // 写的是唯一那份 config.json：面板「插件 → 配置」页刷新看到的就是这些值，
-    // 插件下一次运行（含定时 daily）直接读文件，不需要重载插件。
+// 设置写入唯一 config.json；插件下次动作重读，无需重载。
     setHint('settings-hint', '', '已写入 config.json（面板「插件 → 配置」看到的是同一份）');
     setState('ok', '已保存');
   } catch (e) {
@@ -740,9 +668,7 @@ async function saveSettings() {
   }
 }
 
-// ──────────────────────────────────────────────────────────── 动作
 
-/** 查询状态：带 uid 就只查那一个，不带就查全部。 */
 async function doStatus(uid, btn) {
   const target = btn || $('status');
   await withBusy(target, '查询中…', async () => {
@@ -753,13 +679,7 @@ async function doStatus(uid, btn) {
   });
 }
 
-/**
- * 「立即跑一次 daily」——**不**打插件的 /run，打面板的任务接口。
- *
- * 为什么：daily 要跑一两分钟，而插件界面的请求预算是 30 秒、任务在跑时插件界面请求
- * 还会被 502「正忙」挡掉。面板的任务接口是「入队 + 回 run_id」，跑在插件自己的任务里，
- * 界面这边只轮询运行记录。详见 panel-llrt/docs/mgmusic-migration.md 的「契约对照」一节。
- */
+// daily 入队走面板任务接口并轮询运行记录；插件 /run 受 30 秒 WebUI 预算与 busy 锁限制。
 async function doRun() {
   if (S.running) return;
   const btn = $('run');
@@ -792,7 +712,7 @@ async function doRun() {
       return;
     }
 
-    // 用时只在够长的时候说：一次 0.0s 的失败念出来像在开玩笑
+    // 耗时小于 500ms 时不显示，避免 0.0s 误导。
     const spent = Number(rec.ended_at) - Number(rec.started_at);
     const secs = Number.isFinite(spent) && spent >= 500 ? '，用时 ' + (spent / 1000).toFixed(1) + 's' : '';
     if (rec.status === 'ok') {
@@ -814,20 +734,15 @@ async function doRun() {
   } finally {
     S.running = false;
     PanelUI.busy(btn, false);
-    // daily 会顺带同步 macOS App 账号，可能改了 devices —— 重读一次
+    // daily 可能同步云盘并改变 devices，结束后重读配置。
     await loadAll();
   }
 }
 
 /**
- * 这一次运行完了吗？返回那条记录，或 null（还没开始写 / 还没完）。
- *
- * ⚠ 两个实测出来的细节（都不许照抄 mcloud 那版）：
- *   ① `/api/runs` **不认 task 查询参数** —— 传了会 400
- *      （「unknown field task, expected one of limit, plugin, run_id, q, sort…」）。
- *      所以只按 plugin 拉最近几条，再在这里按 task 名字与时间自己筛。
- *   ② 记录的字段是 **started_at / ended_at（毫秒数字）** 和 `status: 'ok'|'error'`，
- *      没有 finished_at / duration_ms / ok。判「完成」看 ended_at 有没有值。
+ * 返回本次已结束的运行记录，未开始或未结束返回 null。
+ * /api/runs 不支持 task 查询参数；按 plugin 拉取后本地筛选 daily。
+ * started_at/ended_at 为毫秒时间戳，status 为 ok/error；ended_at 非空表示结束。
  */
 async function runRecordSince(sinceMs) {
   try {
@@ -839,7 +754,7 @@ async function runRecordSince(sinceMs) {
     for (const one of rows) {
       if (!one || one.task !== TASK_DAILY) continue;
       if (one.ended_at === undefined || one.ended_at === null) continue;
-      // 只认**这一次**：上一次的记录会一直躺在那儿，不判时间就会立刻「完成」
+      // 只接受本次启动时间之后的记录，避免把上一次完成当作本次完成。
       const started = Number(one.started_at);
       if (Number.isFinite(started) && started < sinceMs - 2000) continue;
       return one;
@@ -850,7 +765,7 @@ async function runRecordSince(sinceMs) {
   }
 }
 
-/** 等这一趟跑完。onTick 每秒叫一次（按钮拿它写秒数）。超时返回 null。 */
+// 最多等待 RUN_WAIT_MAX_MS；每秒回调一次，超时返回 null。
 async function waitRun(sinceMs, onTick) {
   for (;;) {
     const ms = Date.now() - sinceMs;
@@ -904,13 +819,8 @@ async function doSelftest() {
   }
 }
 
-// ──────────────────────────────────────────────────────────── 样式自检（?diag=1）
-//
-// 判据来自 ~/.dsh/skills/panel-plugin-ui §四：出现「我这边对、你那边不对」时，
-// 先要这段输出，别盲改 CSS。打的是**真正生效的东西**：
-//   两个版本号（分辨半新半旧）、data-theme、几个关键 computed 值、样式表清单、
-//   以及本页的结构性事实（账号卡几个、输出几行）、UA。
-// ⚠ 这个块**不能**用内联 style 画（CSP style-src 'self' 会拦掉），样式在 style.css 的 #diag-box。
+// ?diag=1 输出实际样式版本、主题、计算值、样式表与 DOM 结构，用于定位缓存或 CSP 问题。
+// 诊断样式必须位于 style.css，CSP 禁止内联 style。
 
 function diag() {
   const box = $('diag-box');
@@ -921,7 +831,7 @@ function diag() {
     const cs = getComputedStyle(root);
     const out = [];
 
-    out.push('style.css 版本 = ' + (cs.getPropertyValue('--style-ver').trim() || '（读不到：不是我们的 CSS？）'));
+    out.push('style.css 版本 = ' + (cs.getPropertyValue('--style-ver').trim() || '（读不到：不是本页面的 CSS？）'));
     out.push('app.js 版本    = ' + (root.dataset.appVer || '（没标记：旧 app.js）'));
     out.push('data-theme     = ' + (root.dataset.theme || '（没有）') + '   embed = ' + (root.dataset.embed || '0'));
     out.push('--surface      = ' + cs.getPropertyValue('--surface').trim());
@@ -931,7 +841,7 @@ function diag() {
     out.push('--accent       = ' + cs.getPropertyValue('--accent').trim());
     out.push('body 底色      = ' + getComputedStyle(document.body).backgroundColor);
 
-    // 样式表清单：扩展注入的会以 chrome-extension:// 开头，一眼看得出来
+    // 样式表来源含扩展注入项，便于排查外部样式干扰。
     const sheets = Array.prototype.slice.call(document.styleSheets);
     out.push('样式表 ' + sheets.length + ' 份：');
     sheets.forEach((sh) => {
@@ -944,7 +854,7 @@ function diag() {
       out.push('  · ' + (sh.href || '内联') + '（规则 ' + n + '）');
     });
 
-    // 本页的结构性事实：账号卡是 JS 画的，等 DOMContentLoaded 只打一次会得到「0 个」
+    // 账号卡由 JS 渲染，需在渲染后采集数量。
     const cards = document.querySelectorAll('.acct-item');
     out.push('账号卡片 ' + cards.length + ' 个；输出区 ' + (($('out') ? $('out').textContent : '').split('\n').length) + ' 行');
     const first = cards[0];
@@ -955,7 +865,7 @@ function diag() {
     const runBtn = $('run');
     out.push('「立即跑一次」= ' + (runBtn ? runBtn.tagName.toLowerCase()
       + (runBtn.label !== '' ? '（内层 button.btn 已就绪）' : '（内层还没建：/ui.js 没加载？）') : '找不到'));
-    const cb = $('set-comment-enabled'); // 页面上剩下的那个勾选框（面板自绘）
+    const cb = $('set-comment-enabled');
     if (cb) {
       const cbs = getComputedStyle(cb);
       out.push('勾选框 = ' + cbs.width + ' × ' + cbs.height + '  bg=' + cbs.backgroundColor
@@ -971,41 +881,31 @@ function diag() {
   setInterval(collect, 2000);
 }
 
-// ──────────────────────────────────────────────────────────── <p-switch> 的点击兜底
-//
-// 面板 0.8.x 的 <p-switch> 鼠标点不动（2026-11-23 实测，不是插件的锅）：
-//   · 它建的是 <div class="switch">，里面一个 <input class="switch-input"> + 一个 knob；
-//   · .switch-input 被 /app.css 定成 `opacity:0; width:0; height:0`，所以点不到；
-//   · <div> 不是 <label>，点 knob / 文字也没有「激活勾选」这回事；
-//   · 只有 Tab 聚焦到那个 0×0 input 再按空格能改。
-//   面板自己的 scripts/ui-kit-check.mjs 是**直接 `.switch-input`.click()**，所以门禁一直绿。
-//
-// 这里只补「点一下切换」这一件事：不换控件、不碰样式。判据用**结构**而不是版本号 ——
-// 等面板把外层改成 <label>（或自己补 click），`wrap.tagName === 'LABEL'` 就跳过了，
-// 这层兜底自动失效。加了 preventDefault 是为了将来面板真修好时不会「两处各切一次」。
+// 面板 0.8.x 的 p-switch 将 input 缩为 0×0 且外层不是 label，鼠标无法切换。
+// 仅在外层不是 LABEL 时补充点击切换；面板修复后自动跳过。
+// preventDefault 避免未来原生点击与 shim 重复切换。
 const switchShimSeen = new WeakSet();
 
 function makeSwitchClickable(el) {
   if (!el || switchShimSeen.has(el)) return;
   const wrap = el.firstElementChild;
-  if (!wrap || wrap.tagName === 'LABEL') return; // 面板已经修好了，不需要兜底
+  if (!wrap || wrap.tagName === 'LABEL') return; // 外层为 LABEL 时跳过 shim，使用面板原生行为。
   switchShimSeen.add(el);
   el.addEventListener('click', (e) => {
     if (el.hasAttribute('disabled')) return;
     e.preventDefault();
-    // ⚠ setter 是 `!!v`（getter 回布尔），所以传 'on' / '' 才是两边都成立的值
+    // p-switch setter 使用 !!v，getter 返回布尔；赋值必须为 'on' 或 ''。
     el.value = el.value ? '' : 'on';
     el.dispatchEvent(new CustomEvent('change', { detail: { value: !!el.value }, bubbles: true }));
   });
 }
 
-// ──────────────────────────────────────────────────────────── 事件接线
 
 $('refresh').addEventListener('click', loadAll);
 $('add-account').addEventListener('click', openLoginDialog);
 $('link-manage').addEventListener('click', openLinkDialog);
 $('link-close').addEventListener('click', closeLinkDialog);
-// 两个同步按钮：各自转自己的圈，别串（首页那个和弹窗里那个）
+// 两个同步按钮分别显示忙碌态。
 $('link-sync').addEventListener('click', (e) => doLinkSync(e.currentTarget));
 $('link-sync-dialog').addEventListener('click', (e) => doLinkSync(e.currentTarget));
 $('login-cancel').addEventListener('click', closeLoginDialog);
@@ -1023,7 +923,7 @@ $('sign').addEventListener('click', () => doSign('', $('sign')));
 $('comment').addEventListener('click', doComment);
 $('report').addEventListener('click', doReport);
 
-// 换了手机号就解除上一号码的倒计时，让用户能给另一个账号发验证码。
+// 手机号变化时重置上一号码的发码倒计时。
 $('login-phone-code').addEventListener('input', () => {
   const sms = $('login-phone-code');
   if (S.sendPhone && (sms.value || '').trim() !== S.sendPhone) {
@@ -1032,7 +932,6 @@ $('login-phone-code').addEventListener('input', () => {
   }
 });
 
-// 回车由 <p-sms-code> 自己处理（输入框回车 = 点行内「获取验证码」）
 $('login-code').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') doLogin();
 });

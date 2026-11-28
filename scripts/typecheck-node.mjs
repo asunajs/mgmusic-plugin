@@ -1,7 +1,4 @@
-// 插件**服务端**（dist/shop.js，跑在 LLRT 里）的类型检查。
-//
-// 和界面那份分开：服务端用 tsconfig.node.json（nodenext + panel:host paths + LLRT 的 node 子集），
-// 界面用 tsconfig.webui.json（DOM）。混在一起会把 DOM 全局漏进服务端代码。
+// 服务端类型检查使用 tsconfig.node.json；与 WebUI 的 DOM 类型隔离，避免 DOM 全局泄漏到 LLRT 代码。
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';

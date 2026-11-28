@@ -1,22 +1,6 @@
 #!/usr/bin/env node
-/// 咪咕音乐插件的**命令行**（面板插件 + CLI 两件套里的 CLI）。
-///
-/// 定位：面板里的定时任务在 LLRT 里跑；这个 CLI 只做**同一份配置**的诊断与查看 ——
-/// 读的是 `plugin-data/mgmusic/config.json`（与面板表单、插件页同一份，见 R3）。
-///
-///   node src/cli.mjs status [--json]      # 账号 / 联动开关 / 关键参数
-///   node src/cli.mjs check  [--json]      # 配置形状校验（坏配置非零退出）
-///   node src/cli.mjs paths                # 配置解析顺序与最终选中的路径
-///   node src/cli.mjs link                 # 云盘联动清单（谁被禁用）
-///   node src/cli.mjs link off <id|手机号>  # 禁用某个云盘账号的联动（= 面板里的「禁用」）
-///   node src/cli.mjs link on  <id|手机号>  # 恢复联动（= 面板里的「启用」）
-///   node src/cli.mjs --help | --version
-///
-/// 配置来源（先命中先用）：
-///   ① --config <path>   ② $MGMUSIC_CONFIG_PATH
-///   ③ $PANEL_DATA_DIR/plugin-data/mgmusic/config.json
-///   ④ ~/panel-3030/data/plugin-data/mgmusic/config.json（开发机示例，存在才用）
-///   ⑤ ./data/config.json（独立跑，存在才用）
+// mgmusic CLI 与面板共用 plugin-data/mgmusic/config.json。
+// 用法见 --help；配置优先级：--config、--data-dir、MGMUSIC_CONFIG_PATH、PANEL_DATA_DIR、开发机示例、./data。
 import { chmodSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -59,9 +43,7 @@ let cmd = 'status';
 let wantJson = false;
 let configFlag = '';
 let dataDirFlag = '';
-/** 命令后的位置参数（`link off <key>` 里的 `off` 和那个 key）。 */
 const cmdArgs = [];
-/** 第一个位置参数是命令；后面的都进 cmdArgs。选项的值由上面的 ++i 吃掉，不会走到这里。 */
 let sawCommand = false;
 
 for (let i = 0; i < argv.length; i += 1) {
@@ -82,7 +64,7 @@ for (let i = 0; i < argv.length; i += 1) {
 
 if (!['status', 'check', 'paths', 'link'].includes(cmd)) die('不认识的命令：' + cmd + '（见 --help）');
 
-/** 配置候选（顺序即优先级；只有显式给的才允许不存在）。 */
+// 按优先级返回配置候选；显式路径不存在且无其他候选时退出。
 function candidates() {
   const list = [];
   if (configFlag) list.push({ why: '--config', path: resolve(configFlag), must: true });
@@ -122,7 +104,6 @@ function load(path) {
   return cfg;
 }
 
-/** 形状校验：只查「坏了会静默跑错」的那几项。 */
 function inspect(cfg) {
   const errors = [];
   const warnings = [];
@@ -136,7 +117,7 @@ function inspect(cfg) {
     if (d.msisdn !== undefined && !/^1\d{10}$/.test(String(d.msisdn))) {
       errors.push(`devices[${i}].msisdn 不是 11 位手机号`);
     }
-    // uid 有两种长相：纯数字（老账号）和 UUID（新账号，`9aea4c39-…`）。别把 UUID 当坏值。
+    // uid 兼容数字与 UUID；UUID 是合法身份，不应判为坏值。
     if (d.uid !== undefined && d.uid !== '') {
       const uid = String(d.uid);
       const numeric = /^\d+$/.test(uid);
@@ -197,16 +178,10 @@ try {
 const { errors, warnings, devices } = inspect(cfg);
 const size = statSync(picked.path).size;
 
-// ──────────────────────────────────────────────────────────── link：云盘联动名单
-//
-// 与面板页的「云盘联动」是**同一个动作、同一份字段**（R3）：`link off <key>` = 清单里点
-// 「禁用」，`link on <key>` = 点「启用」。写的是同一份 config.json（原子写 + 0600 +
-// `.bak-cli-<时间戳>` 备份）；插件侧 loadConfig() 每次都重读文件，所以写完立刻生效。
-//
-// 为什么 CLI 也要有：用户删了账号却被每日任务同步回来时，人在终端上就能先止血，
-// 不用先开面板找那个按钮。
+// link off/on 与面板联动开关共用 link_disabled；写入采用备份、0600 临时文件与原子 rename。
+// 插件每次动作前重读配置，写入立即生效。
 
-/** 一个云盘账号可能被记在哪几个键上：给的那个 + 本机设备上与它对应的 mcloudId/手机号。 */
+// 联动键包含显式 key 及本机账号对应的 mcloudId/手机号，避免禁用或启用遗漏。
 function linkKeysFor(config, key) {
   const out = [key];
   const push = (v) => {
@@ -226,7 +201,7 @@ function linkKeysFor(config, key) {
   return out;
 }
 
-/** 云盘账号表（只读，不解析 auth —— 这里只要能列出 id/备注/停用态）。 */
+// 只读云盘账号表，不解析 auth；仅返回 id、备注与停用态。
 function readMcloudLite(configPath) {
   const file = join(dirname(dirname(configPath)), 'mcloud', 'shared.json');
   const miss = (reason) => ({ ok: false, file, reason, accounts: [] });
@@ -313,7 +288,7 @@ if (cmd === 'link') {
     process.exit(0);
   }
   const nextCfg = Object.assign({}, cfg, { link_disabled: next });
-  // 写之前再校一遍形状：宁可这次不写，也别把一份坏配置落盘（面板和 daily 都读它）
+  // 写入前再次校验，避免坏配置被面板或 daily 读取。
   const after = inspect(nextCfg);
   if (after.errors.length) {
     console.error('❌ 改完的配置校验不过，没写：' + after.errors.join('；'));
@@ -323,14 +298,14 @@ if (cmd === 'link') {
   const bak = picked.path + '.bak-cli-' + Date.now();
   try {
     writeFileSync(bak, rawText, { mode: 0o600 });
-    try { chmodSync(bak, 0o600); } catch (e) { /* 已是 0600 */ }
+    try { chmodSync(bak, 0o600); } catch (e) {  }
   } catch (e) {
     die('备份失败，没写：' + (e && e.message ? e.message : e), 1);
   }
-  // 原子写：同目录 tmp（0600）→ rename。写到一半被打断会留下半截 JSON，插件读它就会坏。
+  // 同目录临时文件原子 rename，避免中断留下半截 JSON。
   const tmp = picked.path + '.tmp-cli';
   writeFileSync(tmp, JSON.stringify(nextCfg, null, 2) + '\n', { mode: 0o600 });
-  try { chmodSync(tmp, 0o600); } catch (e) { /* 已是 0600 */ }
+  try { chmodSync(tmp, 0o600); } catch (e) {  }
   renameSync(tmp, picked.path);
   if (wantJson) {
     console.log(JSON.stringify({ ok: true, changed: true, action: sub, keys, link_disabled: next, backup: bak }, null, 2));
@@ -342,7 +317,6 @@ if (cmd === 'link') {
   process.exit(0);
 }
 
-/** 这台设备的联动是不是被禁用了（CLI 版；与插件 isDeviceLinkDisabled 同口径）。 */
 function isDevDisabled(dev, list) {
   const keys = [String(dev.mcloudId || '').trim(), String(dev.msisdn || '').trim()].filter(Boolean);
   return keys.some((k) => list.indexOf(k) >= 0);
@@ -360,7 +334,6 @@ if (cmd === 'check') {
   process.exit(errors.length === 0 ? 0 : 1);
 }
 
-// status
 const rows = devices.map((d, i) => ({
   index: i + 1,
   label: String(d.label || ''),

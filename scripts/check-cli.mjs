@@ -1,7 +1,4 @@
-// CLI 冒烟检查：--version / --help / paths / check 四条路径都能跑，坏配置能被抓出来。
-//
-// 为什么要有：CLI 是「两件套」的另一半，它坏了用户会以为是插件坏了；而它不在界面上，
-// 没人会每天点一遍。所以塞进门禁。
+// CLI 冒烟检查覆盖版本、帮助、配置解析、校验与联动开关；坏配置必须非零退出。
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -26,7 +23,6 @@ check('--help 列出命令', /status/.test(help) && /check/.test(help) && /link/
 
 const dir = mkdtempSync(join(tmpdir(), 'mgmusic-cli-'));
 try {
-  // 好配置：3 个号、一个 UUID uid
   const good = join(dir, 'config.json');
   writeFileSync(good, JSON.stringify({
     schema_version: 1,
@@ -47,7 +43,7 @@ try {
   const paths = JSON.parse(run(['paths', '--config', good, '--json']));
   check('paths --json：选中 --config 那份', paths.selected === good, paths.selected);
 
-  // 云盘联动：off 按 mcloudId **和**手机号一起记（漏一个就还会同步回来），on 两个一起删
+  // 禁用/启用必须同时处理 mcloudId 与手机号，否则同步会绕过禁用状态。
   const linkCfg = join(dir, 'link.json');
   writeFileSync(linkCfg, JSON.stringify({
     schema_version: 1,
@@ -70,7 +66,6 @@ try {
   const listed = JSON.parse(run(['link', '--config', linkCfg, '--json']));
   check('link --json：列出云盘账号与本机账号', listed.cloud_accounts.length === 0 && listed.devices.length === 1, JSON.stringify(listed.devices));
 
-  // 坏配置：非零退出 + 报出具体错
   const bad = join(dir, 'bad.json');
   writeFileSync(bad, JSON.stringify({ devices: 'nope', timeout_ms: 5 }));
   let code = 0;

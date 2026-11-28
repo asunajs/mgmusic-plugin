@@ -1,8 +1,5 @@
-// 插件界面（src/webui/*.js）的类型检查门禁。
-//
-// 本仓不装依赖：借同工作区 mcloud-plugin 的 tsc（和 yangshipin / panel-store 一个套路）。
-// 界面是手写 JS，checkJs 能抓到「写错 PanelUI 成员名 / 把控件当普通元素用」这类错，
-// 面板契约（PanelUI + PanelEl）由 types/panel-ui.d.ts 提供，来源是 panel-llrt/web/ui.d.ts。
+// WebUI 类型检查借用同工作区 mcloud-plugin 的 tsc，不新增本仓依赖。
+// PanelUI 与 PanelEl 契约来自面板仓的同步副本。
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';

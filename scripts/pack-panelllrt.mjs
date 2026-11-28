@@ -1,15 +1,6 @@
-// 打一个 **panel-llrt（0.4）形状** 的发布包。
-//
-// 产物形状（旧的 0.3.x 那套 pack.sh 已随旧面板一起删掉）：
-//   · 0.3 老面板：`js/mgmusic.js` + `mgmusic/index.html`
-//   · 0.4 面板：  `mgmusic.js` + `mgmusic.panel.json` + `mgmusic.webui/`（全部平铺在 PLUGINS_DIR 顶层）
-//
-// 必须平铺：0.4 的加载器只扫 `plugins/*.js`，清单读 `plugins/<name>.panel.json`，
-// 界面读 `plugins/<name>.webui/`。塞进 `js/` 就等于「装了但面板看不见」。
-//
-// 产物：dist/mgmusic-plugin-<version>-panel<NN>.zip（+ .sha256、SHA256SUMS）
-//   NN 由清单 min_panel 推（0.7.0 → panel07）；别再把系列号写死，清单一提就对不上。
-// 发布给商店的资产；本地装实例还是走 `npm run deploy:panel`（不经过 zip）。
+// 打包 panel-llrt 发布资产：mgmusic.js、清单与 mgmusic.webui/ 平铺在 zip 根。
+// 面板加载器只扫描插件顶层的 JS、清单和 WebUI 目录。
+// 输出 dist/mgmusic-plugin-<version>-panel<NN>.zip、.sha256 与 SHA256SUMS；NN 由清单 min_panel 推导。
 
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -30,7 +21,7 @@ function die(msg) {
 
 const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
 const version = pkg.version;
-// 系列号从清单推导（和 panel-store 的 pack.mjs 同一口径）
+// panel 标签由清单 min_panel 推导，避免与清单不一致。
 const manifestSrc = readFileSync(join(ROOT, 'dist/panel-llrt/mgmusic.panel.json'), 'utf8');
 const minPanel = String(JSON.parse(manifestSrc).min_panel || '');
 if (!minPanel) die('清单缺 min_panel');
@@ -40,7 +31,6 @@ const zipName = `mgmusic-plugin-${version}-${PANEL_TAG}.zip`;
 const outDir = join(ROOT, 'dist');
 const zipPath = join(outDir, zipName);
 
-// ① 产物得是**刚构建**的：先 npm run build:panelllrt
 const files = [];
 for (const f of [`${NAME}.js`, `${NAME}.panel.json`]) {
   const p = join(DIST, f);
@@ -53,7 +43,6 @@ for (const f of WEBUI_FILES) {
   files.push({ name: `${NAME}.webui/${f}`, path: p });
 }
 
-// ② 形状自检
 for (const f of files) {
   if (f.name.split('/').some((s) => s === '' || s === '.' || s === '..')) {
     die(`zip 里有面板会拒绝的路径：${f.name}`);
@@ -64,7 +53,7 @@ for (const f of files) {
 }
 if (!files.some((f) => f.name === `${NAME}.js`)) die(`${NAME}.js 不在包根目录（0.4 要求平铺）`);
 
-// ③ 产物自证：必须是 0.4 契约，别把 0.3 那份打进发布包
+// 发布前验证产物使用 panel:host 契约。
 const js = readFileSync(join(DIST, `${NAME}.js`), 'utf8');
 if (!js.includes("from 'panel:host'") && !js.includes('from "panel:host"')) {
   die(`${NAME}.js 里没有 panel:host —— 这是 0.3 契约的产物，不能发 0.4 包`);

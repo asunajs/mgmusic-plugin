@@ -1,14 +1,5 @@
-// 云盘联动的离线自检（**不联网、不碰真的面板数据**）。
-//
-// 做法：把 `src/mgmusic.js` 的 `panel:host` 换成桩（内存 state + 假上游），
-// 再把内部函数导出来，然后把「同步 / 禁用 / 幂等 / 删除后不被同步复活 / 读不到时降级」
-// 这几条口径逐条跑一遍。
-//
-// 为什么要这样一个东西：这个插件没有测试基建，而联动这一节的错法都很安静 ——
-// 「同一个号变成两条」「禁用等于偷偷删账号」「读不到就当没账号」都不会报错，
-// 只会在真机上表现为"账号少了一个"或者"多了一台领不到豆的"。
-//
-// 跑：npm run check:link   （deploy:panel 之前会先跑它）
+// 云盘联动离线自检：用内存 state 与假上游替换 panel:host。
+// 覆盖同步、禁用、幂等、删除后不重建及读取失败降级；不访问真实面板数据或上游。
 
 import { readFileSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -26,7 +17,6 @@ const state = new Map();
 const logs = [];
 let fetches = [];
 
-/** 假宿主：state 表用 Map，出站只认换票那两发。 */
 const HOST = {
   log: async () => {},
   info: async (m) => logs.push('I ' + m),
@@ -50,9 +40,7 @@ const HOST = {
   http_fetch: (url, opts) => {
     fetches.push(url);
     if (url.includes('querySpecTokenV2')) {
-      // ⚠ 这里原来写的是 /^Basics+/i —— 只能匹配到 "Basics"，"Basic " 原样留下来，
-      //   base64 解出来是乱码、phone 变 undefined，于是所有夹具号的 uid 都成了 "Uundefined"。
-      //   以前没有断言依赖 uid 所以没暴露；删账号按 uid 认号之后就必须是真号了。
+// Authorization 必须去掉完整 Basic 前缀；仅匹配 Basics 会留下 Basic，导致 Base64 解码错误。
       const raw = Buffer.from(String(opts.headers.authorization).replace(/^Basic\s+/i, ''), 'base64').toString('utf8');
       const phone = raw.split(':')[1];
       return { status: 200, headers: {}, body: JSON.stringify({ success: true, code: '0000', data: { token: 'TKT-' + phone } }) };
@@ -84,7 +72,6 @@ const LF = String.fromCharCode(10);
 const pluginSrc = src.replace(IMPORT, 'const host = globalThis.__HOST__;')
   + LF + 'export { ' + EXPORTS.join(', ') + ' };' + LF;
 writeFileSync(join(TMP, 'plugin.mjs'), pluginSrc);
-// 云盘账号表：一正常 / 一 anon（id 与手机号不同值）/ 一停用 / 一坏 auth
 const acc = (id, label, phone) => ({
   id, label, disabled: false,
   auth: 'Basic ' + Buffer.from('pc:' + phone + ':' + 'x'.repeat(201)).toString('base64'),
@@ -144,7 +131,7 @@ const r5 = m.syncFromMcloud();
 ok('恢复后重新跟随（不重复建）', [r5.counts.added, devices().length], [0, 2]);
 
 console.log('⑥ 删除联动账号：默认同时禁用联动（否则下次同步/每日任务会把它加回来）');
-const victim = devices()[1]; // 「移动」：云盘 id 是 anon-aohk08、手机号是 13600136002（两个键不一样）
+const victim = devices()[1];
 const rm = m.removeDevice({ uid: victim.uid, index: 1 });
 ok('删掉 1 台', devices().length, 1);
 ok('返回说清了「联动号 + 已禁用」', [rm.linked, rm.disable_link], [true, true]);

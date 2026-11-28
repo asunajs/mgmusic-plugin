@@ -1,21 +1,17 @@
 #!/usr/bin/env bash
-# 把 0.4.x 插件装进某个 panel-llrt 实例的插件目录。
-#
-#   面板提供面板，插件归插件项目 —— 所以"上线"这一步在插件项目里做，面板仓不参与。
+# 将构建产物安装到指定 panel-llrt 实例的插件目录。
 #
 # 用法：
 #   npm run deploy:panel                                  # 默认日常实例 ~/panel-3030/plugins
 #   PANEL_PLUGINS_DIR=/path/to/plugins npm run deploy:panel
-#   PANEL_PLUGINS_DIR=... bash scripts/deploy-panel.sh --restart   # 装完顺手重启 launchd 服务
+#   PANEL_PLUGINS_DIR=... bash scripts/deploy-panel.sh --restart
 #
-# 只做四件事：自检 → 构建 → 整份拷贝（判据 cmp 逐个核）→ 告诉你怎么让它生效。
-# 不会去改面板的数据目录，更不会碰账号配置（账号在面板库的 state 表里）。
+# 流程：离线自检 → 构建 → 样式门禁 → 整份复制并逐文件校验 → 提示生效方式。
+# 不修改面板数据目录或账号配置。
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# ⚠ `pwd -P`（物理路径）而不是 `pwd`：项目现在住在 `workspace/panel-plugins/<plugin>/`，
-#   但 `workspace/<plugin>` 留了一个软链给还没切换的会话。用逻辑路径算出来的 ROOT
-#   会是 `workspace/<plugin>`，再 `../..` 就飞到 `~/mobile`，样式门禁直接找不到脚本。
+# 使用物理路径，避免工作区软链使 ROOT 与面板仓的相对位置失效。
 ROOT="$(cd "$HERE/.." && pwd -P)"
 DEST="${PANEL_PLUGINS_DIR:-$HOME/panel-3030/plugins}"
 NAME=mgmusic
@@ -29,12 +25,11 @@ for arg in "$@"; do
 done
 
 cd "$ROOT"
-# 云盘联动的离线自检（不联网）：同步/幂等/禁用/降级四条口径。挂了就别装。
+# 云盘联动离线自检覆盖同步、幂等、禁用与降级。
 node scripts/check-link.mjs
 node scripts/build-panelllrt.mjs
 
-# 样式门禁：面板仓的 check-plugin-style 按 cwd/plugins 扫，所以拿产物在临时目录里摆成插件目录
-# 再跑它 —— 这样"插件归插件项目"之后，这道闸门也没丢。
+# 样式门禁按 cwd/plugins 扫描，因此在临时目录中还原插件布局后执行。
 PANEL_REPO="${PANEL_REPO:-$ROOT/../../panel-llrt}"
 GATE="$PANEL_REPO/scripts/check-plugin-style.mjs"
 if [ -f "$GATE" ]; then
@@ -54,7 +49,7 @@ if [ ! -d "$DEST" ]; then
 fi
 
 echo "→ 装到 $DEST"
-# 收拢形状（第 269 轮）：一个插件一个目录，主文件 / 清单 / 界面都放进去
+# 目录式安装要求主文件、清单与界面位于同一插件目录。
 mkdir -p "${DEST:?}/$NAME"
 cp "dist/panel-llrt/$NAME.js" "$DEST/$NAME/$NAME.js"
 cp "dist/panel-llrt/$NAME.panel.json" "$DEST/$NAME/$NAME.panel.json"

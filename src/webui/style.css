@@ -1,24 +1,13 @@
 /*
-  咪咕音乐插件页的**布局**。规矩只有一条：颜色与控件都来自面板的 /app.css。
-
-  这里**不**做的事（每一条都是踩过的坑，见 ~/.dsh/skills/panel-plugin-ui）：
-    · 不定义面板 token（--bg/--surface/--fg/--line/--accent/--ok/--err/--radius…），只 var() 读；
-    · 不写颜色字面量（#fff / rgb() / white），两个主题才能跟着面板走；
-    · 不写 !important（要压面板就提高特异度，压不住就是面板该补组件）；
-    · 不写 @media (prefers-color-scheme)：主题只认 [data-theme]，由 boot.js 定；
-    · 不碰 input[type=checkbox] 的 border / background / appearance ——
-      面板已经画好了勾选框（app.css 的 html input[type=checkbox]:not(.check-raw)），
-      这里再说一遍「撤掉」就会把它擦成空白（第 153 轮的事故）。
-    · 不重画 .btn / .panel / .input / .badge / .empty / .pre / .dialog*：那些是面板的组件。
+  布局仅使用面板 /app.css 的 token 与组件。
+  不覆盖面板颜色、勾选框或组件样式；主题由 boot.js 设置 data-theme。
+  禁止 prefers-color-scheme 媒体查询与 !important，避免覆盖面板显式主题。
 */
 
-/* 样式表版本号：?diag=1 的自检块读它，用来分辨「CSS 换没换、JS 换没换」这种半新半旧状态。
-   改了本文件就 +1（一个数字，别指望它自动跟着 app.js 走）。 */
+/* style-ver 供 ?diag=1 识别缓存；修改 CSS 时手动递增。 */
 :root {
   --style-ver: 1;
 }
-
-/* ── 页面骨架 ── */
 
 .page {
   max-width: 960px;
@@ -57,14 +46,10 @@
   flex: none;
 }
 
-/* 嵌在面板 iframe 里时（boot.js 给 <html> 挂 data-embed="1"），面板顶栏已经写着插件名，
-   本页再画一次就是**两层标题**、还白占一行。只收标题：右边的状态和「刷新」得留着。 */
+/* iframe 嵌入时隐藏插件标题，避免与面板顶栏重复；保留状态与刷新。 */
 [data-embed='1'] .head-text {
   display: none;
 }
-
-/* ── 通用行 / 网格 ──
-   .row 是「一排按钮」的那种行；.grid2 是两列表单（窄屏一列）。 */
 
 .row {
   display: flex;
@@ -81,13 +66,12 @@
   align-items: start;
 }
 
-/* 勾选行带两行说明，独占一整行（挤在右半边会把说明折成三行） */
+/* 两行说明需要整行宽度，窄屏不会被挤压。 */
 .grid2 > .check-row {
   grid-column: 1 / -1;
 }
 
-/* 自定义元素的宿主默认是 inline：放进网格后要让盒子撑满一格，里面的控件再撑满它。
-   ⚠ 只给宽度，不给颜色/边框 —— 控件长相是面板的。 */
+/* 自定义元素默认 inline；网格内改为 block 以撑满列宽，不覆盖控件外观。 */
 .grid2 > p-number,
 .grid2 > p-field,
 .grid2 > p-select {
@@ -100,13 +84,9 @@
   width: 100%;
 }
 
-/* ── 表单 ──
-   `.field` 的排布（标签在上、控件在下、控件吃满宽度）面板 /app.css 已经有了 ——
-   第 197 轮收口，四个插件统一用它，这里不再各补一份。
-   ⚠ 以前这里写过 `.field{display:flex…}` + `.field > .input{width:100%}`，那是在补面板的缺口；
-     现在面板补齐了，再留一份就会出现「面板改一次、插件盖回去」的老问题。 */
+/* 表单布局由面板 .field 提供；重复定义会覆盖面板后续更新。 */
 
-/* 勾选行：只排布局。⚠ 不要在这里碰 input[type=checkbox] 的 border/background。 */
+/* 只排布局；勾选框的边框与背景由面板绘制。 */
 .check-row {
   display: flex;
   align-items: flex-start;
@@ -132,8 +112,6 @@
   line-height: 1.5;
 }
 
-/* ── 账号卡片 ── */
-
 .acct {
   display: grid;
   gap: 8px;
@@ -142,8 +120,7 @@
   list-style: none;
 }
 
-/* 底色用 --surface-2 + 一条 --line 细线：卡片本体是 --surface，这样刚好差一档。
-   （浅色主题下 --surface-2 与 --bg 只差 4 级，所以这张卡不叠在页面底上、而是叠在卡片里。） */
+/* --surface-2 仅比卡片底色深一档，因此卡片嵌套在卡片内。 */
 .acct-item {
   display: flex;
   align-items: flex-start;
@@ -196,8 +173,6 @@
   flex: 0 0 auto;
 }
 
-/* ── 设置里的折叠区 ── */
-
 .advanced {
   margin-top: 14px;
   padding-top: 12px;
@@ -215,8 +190,7 @@
   margin-bottom: 6px;
 }
 
-/* ── 输出区 ──
-   块本身用面板的 .pre（底色/字色/等宽/换行都是面板给的），这里只调「占多高」。 */
+/* 复用面板 .pre，仅限制高度。 */
 
 .out {
   margin: 10px 0 0;
@@ -227,8 +201,7 @@
   margin-top: 2px;
 }
 
-/* ── 样式自检块（?diag=1）──
-   浮在右下角，不参与布局。颜色走 token —— 自检块自己写死颜色就等于「自检不了自己」。 */
+/* 诊断块固定定位且使用主题 token，避免掩盖主题问题。 */
 
 #diag-box {
   position: fixed;
@@ -251,8 +224,7 @@
   white-space: pre-wrap;
 }
 
-/* ── 窄屏 ──
-   面板的 iframe 可能只有手机那么宽：两列表单变一列、账号卡的动作换到下面一行。 */
+/* 窄屏 iframe 使用单列表单，账号操作移到独立行。 */
 
 @media (max-width: 640px) {
   .page {
@@ -277,9 +249,7 @@
   }
 }
 
-/* hidden 属性在「作者给它写过 display」的元素上会被压掉（.row / .top 都是 display:flex）。
-   这条兜底放在文件最后：同特异度下后写的赢，hidden 说了算。
-   ⚠ 只影响本插件页 —— 插件页是独立 document，跑不到面板里去。 */
+/* 放在末尾以覆盖 .row/.top 的 display:flex；插件页是独立 document。 */
 [hidden] {
   display: none;
 }

@@ -1,12 +1,6 @@
 #!/usr/bin/env node
-// 配置存储的回归测试（0.7.0：唯一真值 = plugin-data/mgmusic/config.json）。
-//
-// 为什么是"把插件源码拷贝一份、把 panel:host 换成假的再 import"：
-//   · 插件是单文件 ESM，配置读写是里面的**真函数**；只有宿主 op 需要替身。
-//   · 这样测的是真代码路径（loadConfig / saveConfig / 迁移 / 路由），不是另写一份模仿品。
-//   · 拷贝时只改一行 import（下面断言了这一点），其余字节不动。
-//
-// 覆盖：roundtrip / 迁移幂等 / 坏 JSON 不崩 / 面板与 WebUI 同源 / 0600 / 登录中间态留在 state。
+// 配置存储回归测试：临时复制插件源码，仅替换 panel:host 导入，使用真实配置读写与迁移函数。
+// 覆盖配置往返、迁移幂等、坏 JSON、面板/WebUI 同源、0600 与登录中间态。
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, statSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -26,9 +20,7 @@ function ok(name, fn) {
     .catch((e) => { failures += 1; console.log('  FAIL ' + name + '\n       ' + (e && e.message ? e.message : e)); });
 }
 
-// ── 宿主替身 ────────────────────────────────────────────────────────────────
-// 只实现插件真用到的那几个 op；sqlite 用内存 Map 模拟 state 表，*未知 SQL 直接抛* ——
-// 免得插件悄悄换 SQL 之后测试还在"过"。
+// 宿主替身用内存 Map 模拟 state；未知 SQL 直接抛错，避免测试绕过实际查询。
 const FAKE_HOST = [
   "const state = new Map();",
   "const box = { dir: '', logs: [], web: null, crons: [], handlers: {}, sidebar: null, stateFile: '' };",
@@ -75,7 +67,6 @@ const FAKE_HOST = [
   "export default host;",
 ].join('\n');
 
-/** 准备一份临时"插件 + 替身"，返回 { dir, dataDir, load(), box } */
 function makeRig() {
   const base = mkdtempSync(join(tmpdir(), 'mgcfg-'));
   const dataDir = join(base, 'data', 'plugin-data', 'mgmusic');
@@ -86,7 +77,7 @@ function makeRig() {
   assert.ok(src.includes(needle), '插件里找不到 panel:host 的 import');
   const repl = "import host from './fake-host.mjs';";
   const patched = src.replace(needle, repl);
-  // 只允许改这一行：把新 import 换回老的，必须与源码逐字节相同
+  // 源码只允许替换导入行，其余内容必须保持不变。
   assert.equal(patched.replace(repl, needle), src, '除了 import 路径不该有别改动');
   const plugin = join(base, 'mgmusic.under-test.mjs');
   writeFileSync(plugin, patched);
@@ -97,14 +88,13 @@ function makeRig() {
     file: join(dataDir, 'config.json'),
     async load() {
       seq += 1;
-      // ⚠ 顺序很重要：替身必须**先**设好 dir，再 import 插件（插件在加载期就问 plugin_data_dir）。
-      // 替身的 URL 不能带 query —— 否则会和插件 import 的那份不是同一个模块实例。
+      // 导入插件前必须初始化数据目录；加载期会异步读取 plugin_data_dir。
+      // 替身 URL 不带 query，确保与插件导入的是同一模块实例。
       const fake = await import(pathToFileURL(join(base, 'fake-host.mjs')).href);
       fake.__host.dir = dataDir;
       const mod = await import(pathToFileURL(plugin).href + '?n=' + seq);
       return { mod, box: fake.__host, state: fake.__state };
     },
-    /** 直接调插件路由（等价于面板/WebUI 发过来的那条请求）。 */
     async route(box, method, rel, body) {
       const res = await box.web({ method, path: '/plugins/mgmusic/' + rel, rel, query: {}, headers: {}, body: body === undefined ? '' : (typeof body === 'string' ? body : JSON.stringify(body)) });
       return { status: res.status, json: JSON.parse(res.body) };
@@ -127,7 +117,6 @@ function device(n, extra) {
 
 console.log('配置存储回归（src/mgmusic.js 0.7.0）');
 
-// 1) 干净安装：没有文件、没有 state → 建出唯一那份 config.json
 await ok('干净安装：建出 config.json（schema_version=1，0600，state 只有迁移标记）', async () => {
   const rig = makeRig();
   const { box, state } = await rig.load();
@@ -135,6 +124,9 @@ await ok('干净安装：建出 config.json（schema_version=1，0600，state �
   const cfg = readJSON(rig.file);
   assert.equal(cfg.schema_version, 1);
   assert.deepEqual(cfg.devices, []);
+  assert.equal(cfg.comment.enabled, true, '新配置默认开启评论任务');
+  const ui = readFileSync(join(ROOT, 'src/webui/index.html'), 'utf8');
+  assert.ok(ui.includes('默认开启'), '界面必须与评论任务默认值一致');
   assert.equal(mode(rig.file), '600', '配置文件必须是 0600');
   assert.ok(state.get('mgmusic.migration_v1'), '应该有迁移标记');
   assert.equal(state.get('mgmusic.config'), undefined, 'state 里不该再有配置');
@@ -144,18 +136,15 @@ await ok('干净安装：建出 config.json（schema_version=1，0600，state �
   assert.equal(got.json.schema_version, 1);
 });
 
-// 2) 迁移：旧 state 里那份配置 → 文件；state 键删掉、老标记删掉、登录中间态留着
 await ok('迁移：state 的 mgmusic.config → config.json；旧键删除、登录中间态保留', async () => {
   const rig = makeRig();
   const legacy = { devices: [device(1), device(2)], topup_min: 45, cert: '', tls: '', comment: { content: '旧评论' } };
   const legacyText = JSON.stringify(legacy);
   const pending = JSON.stringify({ msisdn: '13800000001', at: 1 });
-  // 先塞 state（用一次空的 load 拿到替身，再重新 load）
   const first = await rig.load();
   first.state.set('mgmusic.config', legacyText);
   first.state.set('mgmusic.seed_marker', 'state');
   first.state.set('mgmusic.login_pending', pending);
-  // 这一次加载之前文件还不存在；但上面那次 load 已经跑过迁移 → 删掉文件与标记，模拟"迁移前"
   writeFileSync(rig.file, '');
   first.state.delete('mgmusic.migration_v1');
   const { box, state } = await rig.load();
@@ -174,7 +163,6 @@ await ok('迁移：state 的 mgmusic.config → config.json；旧键删除、登
   assert.equal(got.json.config.devices.length, 2);
 });
 
-// 3) 幂等：同一个数据目录再加载一次，文件内容与标记都不变
 await ok('迁移幂等：再加载一次，文件一个字都不变、设备不翻倍', async () => {
   const rig = makeRig();
   const first = await rig.load();
@@ -190,10 +178,9 @@ await ok('迁移幂等：再加载一次，文件一个字都不变、设备不�
   assert.equal(readJSON(rig.file).devices.length, 1, '设备不该翻倍');
 });
 
-// 4) 合并：文件里有账号、state 里有更新的标量 → state 赢、账号并集
 await ok('迁移合并：state 优先 + 文件补缺（devices 并集去重）', async () => {
   const rig = makeRig();
-  const { box, state } = await rig.load(); // 干净安装，先建文件
+  const { box, state } = await rig.load();
   writeFileSync(rig.file, JSON.stringify({ schema_version: 1, devices: [device(1), device(9)], topup_min: 30 }));
   state.delete('mgmusic.migration_v1');
   state.set('mgmusic.config', JSON.stringify({ devices: [device(1), device(2)], topup_min: 50 }));
@@ -207,7 +194,6 @@ await ok('迁移合并：state 优先 + 文件补缺（devices 并集去重）',
   assert.ok(rig.state === undefined || true);
 });
 
-// 5) 坏 JSON（迁移期）：插件照常加载，坏文件原样留档，写出可用的默认配置
 await ok('坏 JSON（迁移时）：插件不崩，坏文件留档 *.bad-*，新文件可用', async () => {
   const rig = makeRig();
   writeFileSync(rig.file, '{oops');
@@ -222,7 +208,6 @@ await ok('坏 JSON（迁移时）：插件不崩，坏文件留档 *.bad-*，新
   assert.equal(got.json.ok, true);
 });
 
-// 6) 坏 JSON（跑起来以后才坏）：接口报错但不崩，文件不被覆盖
 await ok('坏 JSON（运行期）：GET api/config 回 ok:false 且带路径，文件原样保留', async () => {
   const rig = makeRig();
   const { box } = await rig.load();
@@ -233,7 +218,6 @@ await ok('坏 JSON（运行期）：GET api/config 回 ok:false 且带路径，�
   assert.equal(readFileSync(rig.file, 'utf8'), 'not json', '插件不该覆盖坏文件');
 });
 
-// 7) WebUI 往返：POST api/config → 文件变、0600、GET 读到同一份
 await ok('WebUI 往返：POST api/config 落盘 → GET 读回同一份（0600）', async () => {
   const rig = makeRig();
   const { box } = await rig.load();
@@ -252,12 +236,10 @@ await ok('WebUI 往返：POST api/config 落盘 → GET 读回同一份（0600�
   assert.ok(backups.length >= 1, '覆盖前要留备份');
 });
 
-// 8) 面板同源：面板 PUT 的语义就是"原子写同一份文件" → 插件立刻读到
 await ok('面板与 WebUI 同源：面板写同一份文件，插件下一次 loadConfig 就看见', async () => {
   const rig = makeRig();
   const { box } = await rig.load();
   await rig.route(box, 'POST', 'api/config', { devices: [device(1)], topup_min: 30 });
-  // 模拟面板 PUT /api/plugins/mgmusic/config：它把整份 text 原子写进同一个路径
   const next = Object.assign(readJSON(rig.file), { topup_min: 61 });
   writeFileSync(rig.file, JSON.stringify(next, null, 2), { mode: 0o600 });
   const get = await rig.route(box, 'GET', 'api/config');
@@ -265,7 +247,6 @@ await ok('面板与 WebUI 同源：面板写同一份文件，插件下一次 lo
   assert.equal(get.json.config.devices.length, 1, '面板只覆盖标量，账号不受影响');
 });
 
-// 9) 删账号不复活：devices 清空后重载，还是 0 个
 await ok('删光账号后重载：不会被旧文件/旧 state 复活', async () => {
   const rig = makeRig();
   const first = await rig.load();
@@ -274,16 +255,15 @@ await ok('删光账号后重载：不会被旧文件/旧 state 复活', async ()
   const { box } = await rig.load();
   assert.equal(readJSON(rig.file).devices.length, 1);
   await rig.route(box, 'POST', 'api/config', { devices: [], topup_min: 30 });
-  const { box: box2 } = await rig.load(); // 重载
+  const { box: box2 } = await rig.load();
   assert.equal(readJSON(rig.file).devices.length, 0);
   const get = await rig.route(box2, 'GET', 'api/config');
   assert.equal(get.json.config.devices.length, 0, '重载后不该有账号冒出来');
 });
 
-// 10) 老文件没有 schema_version → 迁移补上并备份原文件
 await ok('老文件没有 schema_version：迁移补 schema 并备份 .bak-migrate-*', async () => {
   const rig = makeRig();
-  // 老面板 0.3.x 的原样文件：没有 schema_version，还带着早就删掉的 app_import
+  // 旧配置可能没有 schema_version，并含已废弃的 app_import；迁移应补版本并丢弃废弃字段。
   writeFileSync(rig.file, JSON.stringify({ app_import: { enabled: true }, devices: [device(1)], topup_min: 20 }));
   await rig.load();
   const cfg = readJSON(rig.file);
@@ -295,7 +275,6 @@ await ok('老文件没有 schema_version：迁移补 schema 并备份 .bak-migra
   assert.equal(backups.length, 1, '改之前要备份原文件');
 });
 
-// 12) 文件比插件新（用户升了插件又回退）：只读，不改写、不动 state
 await ok('文件 schema 比插件新：只读使用，不改写、不迁移（防旧版覆盖新版）', async () => {
   const rig = makeRig();
   const future = JSON.stringify({ schema_version: 9, devices: [device(1)], topup_min: 30 }, null, 2);
@@ -305,13 +284,11 @@ await ok('文件 schema 比插件新：只读使用，不改写、不迁移（�
   assert.equal(state.get('mgmusic.migration_v1'), undefined, '不该打迁移标记');
   const warns = box.logs.filter((l) => l.level === 'warn' && l.msg.indexOf('schema_version=9') >= 0);
   assert.ok(warns.length >= 1, '要 warn 出来：文件比本插件新');
-  // 仍然能读（只读使用）
   const got = await rig.route(box, 'GET', 'api/config');
   assert.equal(got.json.ok, true);
   assert.equal(got.json.config.devices.length, 1);
 });
 
-// 11) 自检要能把配置那层说清楚
 await ok('selftest 带配置读数（路径 / 存在 / schema / 设备数 / 权限）', async () => {
   const rig = makeRig();
   const { box } = await rig.load();
