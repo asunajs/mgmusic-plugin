@@ -140,7 +140,7 @@ await ok('迁移：state 的 mgmusic.config → config.json；旧键删除、登
   const rig = makeRig();
   const legacy = { devices: [device(1), device(2)], topup_min: 45, cert: '', tls: '', comment: { content: '旧评论' } };
   const legacyText = JSON.stringify(legacy);
-  const pending = JSON.stringify({ msisdn: '13800000001', at: 1 });
+  const pending = JSON.stringify({ msisdn: '13800013800', at: 1 });
   const first = await rig.load();
   first.state.set('mgmusic.config', legacyText);
   first.state.set('mgmusic.seed_marker', 'state');

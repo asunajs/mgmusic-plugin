@@ -79,9 +79,9 @@ const acc = (id, label, phone) => ({
 const sharedFile = join(TMP, 'plugin-data', 'mcloud', 'shared.json');
 writeFileSync(sharedFile, JSON.stringify({
   'mcloud.accounts': JSON.stringify([
-    acc('13800138000', '小号', '13800138000'),
-    acc('anon-aohk08', '移动', '13600136002'),
-    { ...acc('13700137001', '停用号', '13700137001'), disabled: true },
+    acc('13800013800', '小号', '13800013800'),
+    acc('anon-aohk08', '移动', '19900000000'),
+    { ...acc('third-account', '停用号', '19900000000'), disabled: true },
     { id: 'bad-1', label: '坏号', disabled: false, auth: 'Basic ' + Buffer.from('oops').toString('base64') },
   ]),
 }));
@@ -100,7 +100,7 @@ const r1 = m.syncFromMcloud();
 ok('新建 2 台（停用的不来、坏 auth 跳过）', devices().length, 2);
 ok('计数（新建 2 / 失败 1）', [r1.counts.added, r1.counts.failed], [2, 1]);
 ok('来源都是云盘联动', devices().map((d) => d.source), ['mcloud-auth', 'mcloud-auth']);
-ok('anon 那台也认得出手机号', devices()[1].msisdn, '13600136002');
+ok('anon 那台也认得出手机号', devices()[1].msisdn, '19900000000');
 
 console.log('② 再同步一次：幂等、零上游请求');
 fetches = [];
@@ -121,12 +121,12 @@ ok('跳过 1 条', r4.counts.skipped, 1);
 ok('零上游请求', fetches.length, 0);
 
 console.log('④ 用手机号也能禁用（anon 账号的 id 与手机号不同值）');
-m.setLinkDisabled('13600136002', true);
+m.setLinkDisabled('19900000000', true);
 ok('仍是禁用状态', m.linkReport().accounts.find((a) => a.id === 'anon-aohk08').disabled, true);
 
 console.log('⑤ 恢复联动');
 m.setLinkDisabled('anon-aohk08', false);
-m.setLinkDisabled('13600136002', false);
+m.setLinkDisabled('19900000000', false);
 const r5 = m.syncFromMcloud();
 ok('恢复后重新跟随（不重复建）', [r5.counts.added, devices().length], [0, 2]);
 
@@ -136,7 +136,7 @@ const rm = m.removeDevice({ uid: victim.uid, index: 1 });
 ok('删掉 1 台', devices().length, 1);
 ok('返回说清了「联动号 + 已禁用」', [rm.linked, rm.disable_link], [true, true]);
 ok('名单里 id 与手机号都在',
-  m.loadConfig().link_disabled.slice().sort(), ['13600136002', 'anon-aohk08'].sort());
+  m.loadConfig().link_disabled.slice().sort(), ['19900000000', 'anon-aohk08'].sort());
 fetches = [];
 const r7 = m.syncFromMcloud();
 ok('再同步：没有复活', devices().length, 1);
@@ -144,7 +144,7 @@ ok('跳过 1 条、新建 0', [r7.counts.skipped, r7.counts.added], [1, 0]);
 ok('一次上游请求都没发（禁用的不问云盘要票）', fetches.length, 0);
 
 console.log('⑦ 恢复联动后能重新同步回来；uid 与 index 对不上时拒绝删');
-m.setLinkDisabled('13600136002', false);
+m.setLinkDisabled('19900000000', false);
 ok('名单清空（id 与手机号一起删）', m.loadConfig().link_disabled, []);
 const r8 = m.syncFromMcloud();
 ok('恢复后重新建回来', [r8.counts.added, devices().length], [1, 2]);

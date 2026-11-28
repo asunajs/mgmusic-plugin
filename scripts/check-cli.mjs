@@ -27,10 +27,10 @@ try {
   writeFileSync(good, JSON.stringify({
     schema_version: 1,
     devices: [
-      { msisdn: '13800138000', uid: '9aea4c39-49e0-4000-8000-000000000000', label: 'A' },
-      { msisdn: '13700137001', uid: '123456789', label: 'B', disabled: true },
+      { msisdn: '13800013800', uid: '9aea4c39-49e0-4000-8000-000000000000', label: 'A' },
+      { msisdn: '19900000000', uid: '123456789', label: 'B', disabled: true },
     ],
-    link_disabled: ['13600136002'],
+    link_disabled: ['third-account'],
     topup_min: 30,
   }));
   const okCheck = run(['check', '--config', good, '--json']);
@@ -48,20 +48,20 @@ try {
   writeFileSync(linkCfg, JSON.stringify({
     schema_version: 1,
     devices: [{
-      label: '云盘号', msisdn: '13800138000', uid: '9aea4c39-49e0-4000-8000-000000000001',
+      label: '云盘号', msisdn: '13800013800', uid: '9aea4c39-49e0-4000-8000-000000000001',
       mcloudId: 'anon-test01', source: 'mcloud-auth',
     }],
     link_disabled: [],
   }));
-  const off = JSON.parse(run(['link', 'off', '13800138000', '--config', linkCfg, '--json']));
+  const off = JSON.parse(run(['link', 'off', '13800013800', '--config', linkCfg, '--json']));
   const afterOff = JSON.parse(readFileSync(linkCfg, 'utf8')).link_disabled;
   check('link off：changed=true', off.changed === true, JSON.stringify(off));
   check('link off：手机号与 mcloudId 都进名单',
-    afterOff.includes('13800138000') && afterOff.includes('anon-test01'), JSON.stringify(afterOff));
-  const on = JSON.parse(run(['link', 'on', '13800138000', '--config', linkCfg, '--json']));
+    afterOff.includes('13800013800') && afterOff.includes('anon-test01'), JSON.stringify(afterOff));
+  const on = JSON.parse(run(['link', 'on', '13800013800', '--config', linkCfg, '--json']));
   const afterOn = JSON.parse(readFileSync(linkCfg, 'utf8')).link_disabled;
   check('link on：名单清空（不留残键）', on.changed === true && afterOn.length === 0, JSON.stringify(afterOn));
-  const noop = JSON.parse(run(['link', 'on', '13800138000', '--config', linkCfg, '--json']));
+  const noop = JSON.parse(run(['link', 'on', '13800013800', '--config', linkCfg, '--json']));
   check('link on：再点一次是没变化（幂等）', noop.changed === false, JSON.stringify(noop));
   const listed = JSON.parse(run(['link', '--config', linkCfg, '--json']));
   check('link --json：列出云盘账号与本机账号', listed.cloud_accounts.length === 0 && listed.devices.length === 1, JSON.stringify(listed.devices));
