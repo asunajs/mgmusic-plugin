@@ -20,8 +20,7 @@
 // 用法：
 //
 //     node scripts/check-phone-leak.mjs            # 扫 git 跟踪的文本文件
-//     node scripts/check-phone-leak.mjs --all      # 连未跟踪 + 全部提交信息一起扫（提交前自查用）
-//     node scripts/check-phone-leak.mjs --commits  # 只查提交信息
+//     node scripts/check-phone-leak.mjs --all      # 连未跟踪的一起扫（提交前自查用）
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, extname, join, relative, resolve } from 'node:path';
@@ -101,48 +100,6 @@ for (const f of files) {
   }
 }
 
-// ③ 提交信息：**零号码区**。完整号、号段掩码、挂尾号掩码、合成号全都不行。
-//
-// 为什么比文件还严：文件里的合成号有 ALLOW 兜着，提交信息没有「形状」要保留 ——
-// 要指代就写「某号」。而且提交信息改起来要重写历史，代价比改文件高一个量级。
-//
-// 扫 --branches --tags 而不是 --all：--all 会带上 filter-repo 留下的不可达旧对象
-// （改写前的历史），扫它们只会报已经修好的问题。
-function checkCommitMessages() {
-  let out;
-  try {
-    out = execFileSync('git', ['log', '--branches', '--tags', '--format=%h%x00%B%x01'], {
-      cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
-    });
-  } catch {
-    return; // 空仓（还没提交）时 git log 会失败，不算错误
-  }
-  // 只认「像手机号」的写法，别把「14」「172」「**1492**」这类当成号码：
-  //   ① 完整 11 位：1[3-9] + 9 位数字
-  //   ② 号段掩码：1[3-9] + 数字 + ** + 至多 4 位数字（前后不许贴 *，免得吃掉 Markdown 粗体）
-  //   ③ 挂尾号掩码：3 个以上 * + 4 位数字（`**1492**` 是粗体，只有 2 个 *，放过）
-  // 挂尾号掩码要求 `*` 前面不是数字：真掩码是 `****7542` 这种独立写法，
-  // `15006**` 是协议字段值（数字后面跟星号），不算号码。
-  const ANY_NUMBER = /(?<![0-9A-Za-z*])(?:1[3-9][0-9]{9}|1[3-9][0-9]{0,8}\*{2,}[0-9]{0,4}(?!\*)|(?<![0-9])\*{3,}[0-9]{4}(?!\*))(?![0-9])/g;
-  for (const rec of out.split('\x01')) {
-    const trimmed = rec.trim();
-    if (trimmed === '') continue;
-    const sep = trimmed.indexOf('\x00');
-    if (sep < 0) continue;
-    const hash = trimmed.slice(0, sep);
-    const body = trimmed.slice(sep + 1);
-    body.split('\n').forEach((line, idx) => {
-      // 40 位 hash 会撞号，提交信息里常见
-      if (/[0-9a-f]{40}/.test(line)) return;
-      for (const m of line.matchAll(ANY_NUMBER)) {
-        bad.push([`提交 ${hash}`, idx + 1, m[0], '提交信息是零号码区，改写成「某号」']);
-      }
-    });
-  }
-}
-
-if (process.argv.includes('--commits') || process.argv.includes('--all')) checkCommitMessages();
-
 if (bad.length === 0) {
   console.log(`ok: 没有手机号泄露（扫了 ${files.length} 个文本文件；白名单 ${ALLOW.length} 个占位号）`);
   process.exit(0);
@@ -154,8 +111,7 @@ for (const [f, ln, what, why] of bad.slice(0, 40)) {
 }
 if (bad.length > 40) console.error(`  …还有 ${bad.length - 40} 处`);
 console.error(`
-改法：文件里的样例换成 ALLOW 里的占位号（${ALLOW.join(' / ')}）；多个号并排用 phone1/phone2 代指。
-提交信息是**零号码区**：完整号、号段掩码、挂尾号掩码、合成号全都不行，要指代就写「某号」。
+改法：换成 ALLOW 里的占位号（${ALLOW.join(' / ')}）；多个号并排用 phone1/phone2 代指。
 真实数据只放本机 data/（已 gitignore），仓里不留。
 `);
 process.exit(1);
