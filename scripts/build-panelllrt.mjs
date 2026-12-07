@@ -15,9 +15,9 @@ const src = readFileSync(join(SRC, 'mgmusic.js'), 'utf8');
 
 // 构建前验证 LLRT 宿主契约、云盘联动与删除联动账号入口，避免装入旧版源码。
 const must = [
-  ["import host from 'panel:host'", '宿主契约：panel:host'],
+  ["import host from './panel-host.mjs'", '宿主契约：相对导入 panel-host.mjs（node 没有 panel: 协议）'],
   ['register_web(', '新面板的 WebUI 分发器'],
-  ['sqlite_exec_sync(', 'state 表存储'],
+  ['await host.sqlite_exec(', 'state 表存储（异步）'],
   // 云盘账号表只读与同步路由是发布契约。
   ['function readMcloudAccounts(', '云盘账号表只读'],
   ["'POST api/link/sync'", '云盘同步路由'],

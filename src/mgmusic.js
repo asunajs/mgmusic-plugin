@@ -11,7 +11,7 @@
 // 「立即跑一次」必须走面板任务接口，插件 /run 仅保留兼容。
 //
 // 协议约束：songTime 按 ce 记账，上报与领奖使用同一 ce；请求统一 Accept-Encoding: identity。
-import host from 'panel:host';
+import host from './panel-host.mjs';
 // LLRT node:fs 不支持 copyFileSync/unlinkSync，existsSync 不可靠；备份用读后写，存在性用 statSync + try/catch。
 import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -51,29 +51,30 @@ const ST_LEGACY_STATE_CONFIG = 'mgmusic.config';
 const ST_SEED_MARK_OLD = 'mgmusic.seed_marker';
 
 // state 表由插件加载时幂等创建，面板不预建。
-host.sqlite_exec_sync(
+// 顶层可以 await（ESM）：面板的 host API 一律异步，插件这边不再有「同步版」。
+await host.sqlite_exec(
     'CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)',
     [],
 );
 
-function stateGet(key) {
-    const r = host.sqlite_query_sync('SELECT value FROM state WHERE key = ?1', [key]);
+async function stateGet(key) {
+    const r = await host.sqlite_query('SELECT value FROM state WHERE key = ?1', [key]);
     const rows = (r && Array.isArray(r.rows)) ? r.rows : [];
     if (!rows.length) return null;
     const v = rows[0].value;
     return (v === undefined || v === null) ? null : String(v);
 }
 
-function stateSet(key, text) {
-    host.sqlite_exec_sync(
+async function stateSet(key, text) {
+    await host.sqlite_exec(
         'INSERT INTO state (key, value, updated_at) VALUES (?1, ?2, ?3) '
         + 'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
         [key, String(text), String(Date.now())],
     );
 }
 
-function stateDel(key) {
-    host.sqlite_exec_sync('DELETE FROM state WHERE key = ?1', [key]);
+async function stateDel(key) {
+    await host.sqlite_exec('DELETE FROM state WHERE key = ?1', [key]);
 }
 
 const BASE = 'https://app.c.nf.migu.cn';
@@ -495,8 +496,8 @@ function loginHeaders(extra) {
     }, extra || {});
 }
 
-function passportFetch(method, path, body, extra) {
-    return fetchRaw(method, PASSPORT + path, loginHeaders(extra), body,
+async function passportFetch(method, path, body, extra) {
+    return await fetchRaw(method, PASSPORT + path, loginHeaders(extra), body,
         { timeout_ms: 15000, tls: '' });
 }
 
@@ -591,8 +592,8 @@ function uidFromCookies(cookie) {
     return '';
 }
 
-function loginPublicKey() {
-    const r = passportFetch('POST', '/password/publickey', '',
+async function loginPublicKey() {
+    const r = await passportFetch('POST', '/password/publickey', '',
         { 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8' });
     const d = parseJsonSafe(r.body) || {};
     if (Number(d.status) !== 2000 || !d.result || !d.result.modulus) {
@@ -606,7 +607,7 @@ function loginPublicKey() {
     };
 }
 
-function sendLoginCode(msisdn) {
+async function sendLoginCode(msisdn) {
     const phone = String(msisdn || '').trim();
     if (!/^1[3-9]\d{9}$/.test(phone)) throw new Error('手机号格式不对');
     const now = Date.now();
@@ -615,7 +616,7 @@ function sendLoginCode(msisdn) {
         throw new Error('该手机号发码太频繁，请 60 秒后再试');
     }
     lastLoginSendAt[phone] = now;
-    const key = loginPublicKey();
+    const key = await loginPublicKey();
     const enc = rsaEncrypt(phone, key.modulus, key.exponent);
     const qs = [
         'msisdn=' + encodeURIComponent(enc),
@@ -629,7 +630,7 @@ function sendLoginCode(msisdn) {
     ].join('&');
     const sendExtra = {};
     if (key.cookie) sendExtra.cookie = key.cookie;
-    const r = passportFetch('GET', '/login/dynamicpassword?' + qs, undefined, sendExtra);
+    const r = await passportFetch('GET', '/login/dynamicpassword?' + qs, undefined, sendExtra);
     const d = parseJsonSafe(r.body) || {};
     if (Number(d.status) !== 2000) {
         throw new Error('发码失败: ' + (d.message || ('status=' + d.status)));
@@ -655,7 +656,7 @@ function uidFromToken(token) {
     }
 }
 
-function probeLoginUser(token, cookie) {
+async function probeLoginUser(token, cookie) {
     const paths = [
         '/portal/userinfo',
         '/portal/user/info',
@@ -675,7 +676,7 @@ function probeLoginUser(token, cookie) {
             try {
                 const sep = paths[i].indexOf('?') >= 0 ? '&' : '?';
                 const url = paths[i] + sep + 'token=' + encodeURIComponent(token);
-                const r = passportFetch('GET', url, undefined, {
+                const r = await passportFetch('GET', url, undefined, {
                     cookie: cookies[j] || '',
                     authorization: 'Bearer ' + token,
                     'x-token': token,
@@ -693,10 +694,10 @@ function probeLoginUser(token, cookie) {
     return null;
 }
 
-function fetchH5Cookies(cookie, token) {
+async function fetchH5Cookies(cookie, token) {
     try {
         const url = REFERER + (token ? ('?token=' + encodeURIComponent(token)) : '');
-        const r = fetchRaw('GET', url, {
+        const r = await fetchRaw('GET', url, {
             'user-agent': UA,
             accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             'accept-language': 'zh-CN,zh-Hans;q=0.9',
@@ -787,7 +788,7 @@ function parseMcloudAuth(raw) {
  * 先 querySpecTokenV2(toSourceId=012008)，再 token-validate(token=ANDT<票>, type=2, sourceId=220029)。
  * deviceid 为空时新建，非空时沿用；返回值不包含云盘 auth。
  */
-function mintAndValidate(rawAuth, cfg, deviceid) {
+async function mintAndValidate(rawAuth, cfg, deviceid) {
     const auth = parseMcloudAuth(rawAuth);
     const mintHeaders = {
         'content-type': 'application/json;charset=UTF-8',
@@ -796,7 +797,7 @@ function mintAndValidate(rawAuth, cfg, deviceid) {
         'user-agent': MCLOUD_UA,
         'accept-encoding': 'identity',
     };
-    const mintRes = fetchRaw(
+    const mintRes = await fetchRaw(
         'POST',
         MCLOUD_SPEC_URL,
         mintHeaders,
@@ -823,7 +824,7 @@ function mintAndValidate(rawAuth, cfg, deviceid) {
         'accept-encoding': 'identity',
         'user-agent': UA,
     };
-    const exchangeRes = fetchRaw('GET', MIGU_H5_TOKEN_URL + '?' + query, exchangeHeaders, undefined, cfg);
+    const exchangeRes = await fetchRaw('GET', MIGU_H5_TOKEN_URL + '?' + query, exchangeHeaders, undefined, cfg);
     const exchange = parseJsonSafe(exchangeRes.body);
     if (!exchange || String(exchange.code) !== '000000' || !exchange.data) {
         const msg = exchange && exchange.info ? exchange.info : '未知错误';
@@ -834,9 +835,9 @@ function mintAndValidate(rawAuth, cfg, deviceid) {
     return { phone: auth.phone, uid: uid, deviceid: did };
 }
 
-function importMcloudAuth(rawAuth, label) {
+async function importMcloudAuth(rawAuth, label) {
     const cfg = loadConfig();
-    const id = mintAndValidate(rawAuth, cfg, '');
+    const id = await mintAndValidate(rawAuth, cfg, '');
     const ce = makeCe(id.uid, id.phone, id.deviceid);
     const next = saveLoginDevice(
         id.phone,
@@ -1067,7 +1068,7 @@ function findLinkIndex(cfg, acc) {
 
 // 同步为幂等操作：新建、认回或仅在缺身份时换票。
 // 禁用账号跳过；云盘中消失的本地账号不删除，因为无法区分读取失败与真实删除。
-function syncFromMcloud() {
+async function syncFromMcloud() {
     let accounts;
     try {
         accounts = readMcloudAccounts();
@@ -1109,7 +1110,7 @@ function syncFromMcloud() {
                 touched = true;
                 if (!dev.uid || !dev.ce) {
                     try {
-                        const id = mintAndValidate(acc.auth, cfg, String(dev.deviceid || ''));
+                        const id = await mintAndValidate(acc.auth, cfg, String(dev.deviceid || ''));
                         dev.uid = id.uid;
                         dev.deviceid = id.deviceid;
                         dev.ce = makeCe(id.uid, acc.phone, id.deviceid);
@@ -1128,7 +1129,7 @@ function syncFromMcloud() {
             continue;
         }
         try {
-            const id = mintAndValidate(acc.auth, cfg, '');
+            const id = await mintAndValidate(acc.auth, cfg, '');
             cfg.devices.push({
                 label: acc.label || ('migu-' + String(acc.phone).slice(-4)),
                 msisdn: acc.phone,
@@ -1168,7 +1169,7 @@ function syncFromMcloud() {
 }
 
 // 联动账号失败时使用云盘当前凭据重换票；禁用账号不换票。
-function relinkDevice(cfg, dev) {
+async function relinkDevice(cfg, dev) {
     const accounts = readMcloudAccounts();
     let acc = null;
     for (let i = 0; i < accounts.length; i += 1) {
@@ -1183,7 +1184,7 @@ function relinkDevice(cfg, dev) {
     }
     if (!acc) throw new Error('云盘账号表里没有这个号（可能被删了）');
     if (isLinkDisabled(cfg, acc)) throw new Error('这个号在云盘联动里被禁用了');
-    const id = mintAndValidate(acc.auth, cfg, String(dev.deviceid || ''));
+    const id = await mintAndValidate(acc.auth, cfg, String(dev.deviceid || ''));
     dev.uid = id.uid;
     dev.deviceid = id.deviceid;
     dev.ce = makeCe(id.uid, acc.phone, id.deviceid);
@@ -1197,10 +1198,10 @@ function relinkDevice(cfg, dev) {
  * 联动账号失败时最多重换票并重试一次；短信账号与禁用账号不处理。
  * TODO(待确认): 票据重放/会话叠加风险未验证，因此不做预防性换票。
  */
-function relinkIfLinked(cfg, dev, index, attempt, fn) {
+async function relinkIfLinked(cfg, dev, index, attempt, fn) {
     if (!dev || dev.source !== 'mcloud-auth' || attempt.relinked) return null;
     try {
-        relinkDevice(cfg, dev);
+        await relinkDevice(cfg, dev);
     } catch (e) {
         error('[' + deviceLabel(dev, index) + '] 重换票失败：' + (e && e.message ? e.message : e));
         return null;
@@ -1209,25 +1210,25 @@ function relinkIfLinked(cfg, dev, index, attempt, fn) {
     saveConfig(cfg);
     debug('[' + deviceLabel(dev, index) + '] 用云盘最新凭据重换票成功（uid '
         + mask(String(dev.uid || ''), 6, 4) + '），重试一次');
-    return fn();
+    return await fn();
 }
 
 // 身份校验失败时，联动账号可用云盘最新凭据重换票再校验一次；短信账号不自动换票。
-function ensureIdentity(cfg, dev, index) {
+async function ensureIdentity(cfg, dev, index) {
     try {
-        return assertIdentity(dev, cfg);
+        return await assertIdentity(dev, cfg);
     } catch (e) {
         // 只有明确的认证失败才重换票；网络/解析错误换票修不好。
         if (!dev || dev.source !== 'mcloud-auth' || !isAuthFailure(e)) throw e;
         try {
-            relinkDevice(cfg, dev);
+            await relinkDevice(cfg, dev);
         } catch (e2) {
             error('[' + deviceLabel(dev, index) + '] 重换票失败：' + (e2 && e2.message ? e2.message : e2));
             throw e;
         }
         saveConfig(cfg);
         debug('[' + deviceLabel(dev, index) + '] 身份校验失败，已用云盘最新凭据重换票，重试一次');
-        return assertIdentity(dev, cfg);
+        return await assertIdentity(dev, cfg);
     }
 }
 
@@ -1239,12 +1240,12 @@ function isAuthFailure(e) {
 }
 
 // 同步步骤机的自救包装：仅联动账号在**明确认证失败**时重换票并重试一次；其余异常原样抛。
-function withRelinkSync(cfg, dev, index, fn) {
+async function withRelinkSync(cfg, dev, index, fn) {
     try {
-        return fn();
+        return await fn();
     } catch (e) {
         if (!isAuthFailure(e)) throw e;
-        const again = relinkIfLinked(cfg, dev, index, { relinked: false }, fn);
+        const again = await relinkIfLinked(cfg, dev, index, { relinked: false }, fn);
         if (again !== null && again !== undefined) return again;
         throw e;
     }
@@ -1356,7 +1357,7 @@ function removeDevice(opts) {
         link_disabled: linkDisabledList(cfg),
     };
 }
-function followLoginRedirect(redirectURL, token, cookie) {
+async function followLoginRedirect(redirectURL, token, cookie) {
     let raw = String(redirectURL || '').trim();
     if (!raw) return { cookie: cookie, uid: '', body: '' };
     if (raw.indexOf('//') === 0) raw = 'https:' + raw;
@@ -1368,7 +1369,7 @@ function followLoginRedirect(redirectURL, token, cookie) {
         + '&logintype=SMS_CODE';
     try {
         const ck = mergeCookies(cookie, 'mgpt_session_id=' + token);
-        const r = fetchRaw('GET', url, loginHeaders({
+        const r = await fetchRaw('GET', url, loginHeaders({
             cookie: ck,
             accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         }), undefined, { timeout_ms: 15000, tls: '' });
@@ -1382,13 +1383,13 @@ function followLoginRedirect(redirectURL, token, cookie) {
     }
 }
 
-function loginWithCode(msisdn, code) {
+async function loginWithCode(msisdn, code) {
     const phone = String(msisdn || '').trim();
     const sms = String(code || '').trim();
     if (!/^1[3-9]\d{9}$/.test(phone)) throw new Error('手机号格式不对');
     if (!/^\d{6}$/.test(sms)) throw new Error('验证码必须是 6 位数字');
 
-    const key = loginPublicKey();
+    const key = await loginPublicKey();
     const encPhone = rsaEncrypt(phone, key.modulus, key.exponent);
     const encCode = rsaEncrypt(sms, key.modulus, key.exponent);
     const body = [
@@ -1404,7 +1405,7 @@ function loginWithCode(msisdn, code) {
     ].join('&');
     const authExtra = { 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8' };
     if (key.cookie) authExtra.cookie = key.cookie;
-    const r = passportFetch('POST', '/authn/dynamicpassword', body, authExtra);
+    const r = await passportFetch('POST', '/authn/dynamicpassword', body, authExtra);
     const d = parseJsonSafe(r.body) || {};
     if (Number(d.status) !== 2000) {
         throw new Error('登录失败: ' + (d.message || ('status=' + d.status)));
@@ -1426,7 +1427,7 @@ function loginWithCode(msisdn, code) {
     if (!uid) uid = findUid(d);
     if (!uid || String(uid) === '0') {
         try {
-            uid = resolveUidByPhone(phone, deviceid, cfgNow);
+            uid = await resolveUidByPhone(phone, deviceid, cfgNow);
         } catch (e) {
             throw new Error('登录成功，但按手机号解析真实 uid 失败：'
                 + (e && e.message ? e.message : e));
@@ -1445,11 +1446,11 @@ function loginWithCode(msisdn, code) {
         }
     }
     // 登录成功后删除 state 中的 pending 键；不存在时忽略，保持幂等。
-    try { stateDel(ST_LOGIN_PENDING); } catch (e) {  }
+    try { await stateDel(ST_LOGIN_PENDING); } catch (e) {  }
     const lines = ['[migu-' + phone.slice(-4) + '] 短信登录成功，H5 凭证已生成'
         + '（uid=' + mask(String(uid), 6, 4) + ', deviceid=' + mask(deviceid, 8, 4) + '）'];
     try {
-        const st = queryState(dev, cfg);
+        const st = await queryState(dev, cfg);
         lines.push('[migu-' + phone.slice(-4) + '] H5 凭证测试：音符=' + st.bean
             + ' 任务=' + Object.keys(st.tasks).length + ' 个');
     } catch (e) {
@@ -1669,7 +1670,7 @@ function mergeConfigs(fileRaw, legacyRaw) {
  * 文件先备份再原子写；旧 state 原文存入 config.legacy，随后删除旧键与 seed_marker。
  */
 async function migrateConfigOnce() {
-    if (stateGet(ST_MIGRATION) !== null) return { migrated: false, reason: '已迁移过' };
+    if (await stateGet(ST_MIGRATION) !== null) return { migrated: false, reason: '已迁移过' };
     const path = configFilePath();
     if (!path) {
         warn('[' + PLUGIN + '] 拿不到 plugin_data_dir，跳过配置迁移（配置文件不可用）');
@@ -1711,7 +1712,7 @@ async function migrateConfigOnce() {
         return { migrated: false, reason: '文件是更新版本写的' };
     }
 
-    const legacyText = stateGet(ST_LEGACY_STATE_CONFIG);
+    const legacyText = await stateGet(ST_LEGACY_STATE_CONFIG);
     let legacyRaw = null;
     if (legacyText) {
         try {
@@ -1748,10 +1749,10 @@ async function migrateConfigOnce() {
         return { migrated: false, reason: '写文件失败' };
     }
 
-    if (legacyText) stateSet(ST_LEGACY_CONFIG, legacyText);
-    if (legacyText !== null) stateDel(ST_LEGACY_STATE_CONFIG);
-    stateDel(ST_SEED_MARK_OLD);
-    stateSet(ST_MIGRATION, JSON.stringify({
+    if (legacyText) await stateSet(ST_LEGACY_CONFIG, legacyText);
+    if (legacyText !== null) await stateDel(ST_LEGACY_STATE_CONFIG);
+    await stateDel(ST_SEED_MARK_OLD);
+    await stateSet(ST_MIGRATION, JSON.stringify({
         at: Date.now(),
         from: source,
         schema: SCHEMA_VERSION,
@@ -1777,7 +1778,7 @@ function certOf(cfg) {
 }
 
 
-function fetchRaw(method, url, headers, body, cfg) {
+async function fetchRaw(method, url, headers, body, cfg) {
     const opts = {
         method: method,
         headers: headers,
@@ -1787,7 +1788,7 @@ function fetchRaw(method, url, headers, body, cfg) {
     if (cfg.tls === 'native') opts.tls = 'native';
     let res;
     try {
-        res = host.http_fetch(url, opts);
+        res = await host.fetch(url, opts);
     } catch (e) {
         throw new Error('请求失败: ' + (e && e.message ? e.message : e));
     }
@@ -1949,9 +1950,9 @@ function commentBody(dev, cfg) {
 }
 
 // 评论任务由 comment.enabled 控制；默认开启，Android V005 路径可用。
-function commentTask(dev, cfg, label) {
+async function commentTask(dev, cfg, label) {
     const c = cfg.comment || {};
-    const st = queryState(dev, cfg);
+    const st = await queryState(dev, cfg);
     const t = st.tasks[COMMENT_TASK_ID] || {};
     const done = Number(t.completeTime || 0) >= Number(t.needCompleteTime || 1);
     if (!c.enabled) {
@@ -1974,7 +1975,7 @@ function commentTask(dev, cfg, label) {
         const headers = h5Headers(dev, ce);
         headers['content-type'] = 'application/json';
         headers['content-length'] = String(utf8(body).length);
-        res = fetchRaw('POST', COMMENT_BASE + path, headers, body, cfg);
+        res = await fetchRaw('POST', COMMENT_BASE + path, headers, body, cfg);
     } else if (c.mode === 'ios') {
         const sign = mgSign([utf8(path + ce + ts + body)], certOf(cfg));
         const headers = nativeHeaders(dev, ce, ts, sign, body);
@@ -1982,19 +1983,19 @@ function commentTask(dev, cfg, label) {
         headers.pkgname = 'iOSMigu';
         headers.logid = 'gd@' + String(c.song_id || '') + '@90000002';
         headers.accept = '*/*';
-        res = fetchRaw('POST', COMMENT_BASE + path, headers, body, cfg);
+        res = await fetchRaw('POST', COMMENT_BASE + path, headers, body, cfg);
     } else {
 // Android 评论签名输入为 path+ce+ts+body；fkToken 可空，成功以任务状态变为完成确认。
         const sign = mgSign([utf8(path + ce + ts + body)], certOf(cfg));
         const headers = androidCommentHeaders(dev, ce, ts, sign, body, c.song_id);
-        res = fetchRaw('POST', COMMENT_BASE + path, headers, body, cfg);
+        res = await fetchRaw('POST', COMMENT_BASE + path, headers, body, cfg);
     }
     const data = parseJsonSafe(res.body) || {};
     const code = apiCode(data);
     const lines = ['[' + label + '] 评论: HTTP ' + res.status
         + ' code=' + code + ' ' + (apiInfo(data) || res.body.slice(0, 120))];
     if (code === '000000') {
-        const st2 = queryState(dev, cfg);
+        const st2 = await queryState(dev, cfg);
         const t2 = st2.tasks[COMMENT_TASK_ID] || {};
         if (Number(t2.completeTime || 0) >= Number(t2.needCompleteTime || 1)) {
             lines.push('[' + label + '] 评论: OK 任务已完成');
@@ -2007,7 +2008,7 @@ function commentTask(dev, cfg, label) {
     return lines;
 }
 
-function callApi(dev, cfg, method, path, bodyObj) {
+async function callApi(dev, cfg, method, path, bodyObj) {
     const ce = devCe(dev);
     const headers = h5Headers(dev, ce);
     let body;
@@ -2015,7 +2016,7 @@ function callApi(dev, cfg, method, path, bodyObj) {
         body = JSON.stringify(bodyObj);
         headers['content-type'] = 'application/json;charset=utf-8';
     }
-    const res = fetchRaw(method, BASE + path, headers, body, cfg);
+    const res = await fetchRaw(method, BASE + path, headers, body, cfg);
     let data;
     try {
         data = JSON.parse(res.body);
@@ -2034,15 +2035,15 @@ function ensureOk(res, what) {
 }
 
 
-function queryState(dev, cfg) {
-    const qt = ensureOk(callApi(dev, cfg, 'GET', '/act-task/query-tasks'), 'query-tasks');
+async function queryState(dev, cfg) {
+    const qt = ensureOk(await callApi(dev, cfg, 'GET', '/act-task/query-tasks'), 'query-tasks');
     const tasks = {};
     const list = Array.isArray(qt.data) ? qt.data : [];
     for (let i = 0; i < list.length; i += 1) {
         const t = list[i];
         if (t && t.id !== undefined) tasks[t.id] = t;
     }
-    const beanRes = callApi(dev, cfg, 'GET', '/act-jbzx/ai-bean/query-available');
+    const beanRes = await callApi(dev, cfg, 'GET', '/act-jbzx/ai-bean/query-available');
     const beanData = ensureOk(beanRes, 'ai-bean');
     const bean = (beanData.data && beanData.data.availableNum !== undefined)
         ? Number(beanData.data.availableNum) : -1;
@@ -2050,22 +2051,22 @@ function queryState(dev, cfg) {
 }
 
 // 签到独立于 task-report，使用 /act-jbzx/sign。
-function querySignState(dev, cfg) {
-    const r = ensureOk(callApi(dev, cfg, 'GET', '/act-jbzx/sign/status'), 'sign-status');
+async function querySignState(dev, cfg) {
+    const r = ensureOk(await callApi(dev, cfg, 'GET', '/act-jbzx/sign/status'), 'sign-status');
     return r.data || {};
 }
 
 // 新人签到状态以 days/isSign 为判据。
-function queryNewUserSignState(dev, cfg) {
-    const r = ensureOk(callApi(dev, cfg, 'GET', '/act-jbzx/new-user-receive/status'), 'new-user-sign-status');
+async function queryNewUserSignState(dev, cfg) {
+    const r = ensureOk(await callApi(dev, cfg, 'GET', '/act-jbzx/new-user-receive/status'), 'new-user-sign-status');
     return r.data || {};
 }
 
 // 新人签到走 /act-jbzx/new-user-receive，body 为 {}；普通 /sign 对无资格账号返回 200013。
-function newUserSignTask(dev, cfg, label) {
+async function newUserSignTask(dev, cfg, label) {
     let st;
     try {
-        st = queryNewUserSignState(dev, cfg);
+        st = await queryNewUserSignState(dev, cfg);
     } catch (e) {
         return null;
     }
@@ -2078,14 +2079,14 @@ function newUserSignTask(dev, cfg, label) {
             lines: ['[' + label + '] 签到: 新人签到 今日已领（第' + (num || 1) + '天），跳过'],
         };
     }
-    const r = callApi(dev, cfg, 'POST', '/act-jbzx/new-user-receive', {});
+    const r = await callApi(dev, cfg, 'POST', '/act-jbzx/new-user-receive', {});
     const code = apiCode(r.data);
     if (code === '000000') {
         const score = (r.data && r.data.data && r.data.data.scoreNum !== undefined)
             ? ' +' + r.data.data.scoreNum : '';
         const lines = ['[' + label + '] 签到: 新人签到 OK' + score];
         try {
-            const after = queryNewUserSignState(dev, cfg);
+            const after = await queryNewUserSignState(dev, cfg);
             if (after.isSign) {
                 lines.push('[' + label + '] 签到: 已确认（新人第' + Number(after.currentDay || num + 1) + '天）');
             }
@@ -2101,13 +2102,13 @@ function newUserSignTask(dev, cfg, label) {
 }
 
 // 每日签到已签时跳过；新人账号走 new-user-receive，普通 sign 返回 200013。
-function signTask(dev, cfg, label) {
+async function signTask(dev, cfg, label) {
     const lines = [];
-    const nu = newUserSignTask(dev, cfg, label);
+    const nu = await newUserSignTask(dev, cfg, label);
     if (nu) return nu;
     let before;
     try {
-        before = querySignState(dev, cfg);
+        before = await querySignState(dev, cfg);
     } catch (e) {
         return { ok: false, lines: ['[' + label + '] 签到: 查询失败 ' + (e && e.message ? e.message : e)] };
     }
@@ -2119,7 +2120,7 @@ function signTask(dev, cfg, label) {
             lines: ['[' + label + '] 签到: 今日已签（第' + (num || 1) + '天），跳过'],
         };
     }
-    const r = callApi(dev, cfg, 'POST', '/act-jbzx/sign');
+    const r = await callApi(dev, cfg, 'POST', '/act-jbzx/sign');
     const code = apiCode(r.data);
     if (code === '000000') {
         lines.push('[' + label + '] 签到: OK' + (r.data && r.data.data && r.data.data.scoreNum !== undefined
@@ -2128,7 +2129,7 @@ function signTask(dev, cfg, label) {
         lines.push('[' + label + '] 签到: 今日已签，跳过');
     } else if (code === '200013') {
         // 普通签到无资格时尝试一次新人签到。
-        const retry = newUserSignTask(dev, cfg, label);
+        const retry = await newUserSignTask(dev, cfg, label);
         if (retry) return retry;
         // 200013 且无新人资格时记跳过，不计为插件失败。
         lines.push('[' + label + '] 签到: SKIP 200013 暂无法参与（账号不符合活动资格）');
@@ -2137,7 +2138,7 @@ function signTask(dev, cfg, label) {
         return { ok: false, lines: ['[' + label + '] 签到: FAIL ' + code + ' ' + apiInfo(r.data)] };
     }
     try {
-        const after = querySignState(dev, cfg);
+        const after = await querySignState(dev, cfg);
         if (after.isSign) {
             lines.push('[' + label + '] 签到: 已确认（第' + Number(after.signNum || num + 1) + '天）');
         }
@@ -2149,8 +2150,8 @@ function signTask(dev, cfg, label) {
 }
 
 // getMyPage 身份硬校验：userId 与配置不一致时禁止写操作。
-function queryIdentity(dev, cfg) {
-    const r = ensureOk(callApi(dev, cfg, 'GET', '/v2.0/user/getMyPage.do'), 'getMyPage');
+async function queryIdentity(dev, cfg) {
+    const r = ensureOk(await callApi(dev, cfg, 'GET', '/v2.0/user/getMyPage.do'), 'getMyPage');
     const u = (r.data && r.data.userInfo) || {};
     return {
         uid: String(u.userId || ''),
@@ -2159,8 +2160,8 @@ function queryIdentity(dev, cfg) {
     };
 }
 
-function assertIdentity(dev, cfg) {
-    const id = queryIdentity(dev, cfg);
+async function assertIdentity(dev, cfg) {
+    const id = await queryIdentity(dev, cfg);
     if (!id.uid) throw new Error('身份校验失败：getMyPage 没返回 userId');
     if (dev.uid && String(dev.uid) !== id.uid) {
         throw new Error('身份校验失败：配置 uid=' + mask(String(dev.uid), 6, 4)
@@ -2170,7 +2171,7 @@ function assertIdentity(dev, cfg) {
 }
 
 // 按 ce 中的 msisdn 解析真实 uid；临时 uid 可用于探测，取得 userId 后再重建 ce。
-function resolveUidByPhone(phone, deviceid, cfg) {
+async function resolveUidByPhone(phone, deviceid, cfg) {
     const probeUid = 'probe';
     const probe = {
         uid: probeUid,
@@ -2178,27 +2179,27 @@ function resolveUidByPhone(phone, deviceid, cfg) {
         deviceid: String(deviceid),
         ce: makeCe(probeUid, String(phone), String(deviceid)),
     };
-    const id = queryIdentity(probe, cfg);
+    const id = await queryIdentity(probe, cfg);
     if (!id.uid || id.uid === '0') {
         throw new Error('按手机号解析 uid 失败：getMyPage 没返回 userId');
     }
     return id.uid;
 }
 
-function getSongTask(dev, cfg) {
-    const r = ensureOk(callApi(dev, cfg, 'GET', '/act-jbzx/song-task/v2.0'), 'song-task');
+async function getSongTask(dev, cfg) {
+    const r = ensureOk(await callApi(dev, cfg, 'GET', '/act-jbzx/song-task/v2.0'), 'song-task');
     return r.data || {};
 }
 
 /** 返回 { status, body, headers, ts }。 */
-function reportDuration(dev, durMs, cfg) {
+async function reportDuration(dev, durMs, cfg) {
     const ce = devCe(dev);
     const ts = String(Date.now());
     const pt = JSON.stringify({ duration: Math.floor(durMs), transactionId: uuidV4() });
     const bodyHex = mgEncode(pt);
     const sign = mgSign([utf8(SD_PATH + ce + ts + bodyHex)], certOf(cfg));
     const headers = reportHeaders(dev, ce, ts, sign, bodyHex);
-    const res = fetchRaw('POST', BASE + SD_PATH, headers, bodyHex, cfg);
+    const res = await fetchRaw('POST', BASE + SD_PATH, headers, bodyHex, cfg);
     return { status: res.status, body: res.body, headers: res.headers, ts: ts };
 }
 
@@ -2207,9 +2208,9 @@ function reportCode(body) {
     return data ? apiCode(data) : '';
 }
 
-function receiveSongRewards(dev, cfg, label) {
+async function receiveSongRewards(dev, cfg, label) {
     const lines = [];
-    const st = getSongTask(dev, cfg);
+    const st = await getSongTask(dev, cfg);
     const songTime = Number(st.songTime || 0);
     const tasks = Array.isArray(st.tasks) ? st.tasks : [];
     let gained = 0;
@@ -2218,7 +2219,7 @@ function receiveSongRewards(dev, cfg, label) {
         const t = tasks[i];
         if (!t || t.id === undefined) continue;
         if (Number(t.status) === 2) continue; // 状态值 2 表示已领取。
-        const r = callApi(dev, cfg, 'POST', '/act-jbzx/receive-task-rewards/v2.0', { taskId: t.id });
+        const r = await callApi(dev, cfg, 'POST', '/act-jbzx/receive-task-rewards/v2.0', { taskId: t.id });
         const code = apiCode(r.data);
         if (code === '000000') {
             const n = Number((r.data.data || {}).aiBeanNum || 0);
@@ -2234,12 +2235,12 @@ function receiveSongRewards(dev, cfg, label) {
     return { lines: lines, gained: gained, failed: failed, songTime: songTime };
 }
 
-function topupSongtime(dev, cfg, label) {
+async function topupSongtime(dev, cfg, label) {
     const targetMin = Number(dev.topup_min !== undefined ? dev.topup_min : cfg.topup_min);
     if (!(targetMin > 0)) {
         return { lines: ['[' + label + '] 听歌补报已关闭(topup_min=0)'], ok: true };
     }
-    const st = getSongTask(dev, cfg);
+    const st = await getSongTask(dev, cfg);
     const songTime = Number(st.songTime || 0);
     const targetMs = Math.floor(targetMin * 60000);
     const need = targetMs - songTime;
@@ -2251,7 +2252,7 @@ function topupSongtime(dev, cfg, label) {
     }
     let r;
     try {
-        r = reportDuration(dev, need, cfg);
+        r = await reportDuration(dev, need, cfg);
     } catch (e) {
         return {
             lines: ['[' + label + '] 补报 ' + (need / 60000).toFixed(1) + 'min 失败: '
@@ -2282,35 +2283,35 @@ async function runDevice(dev, cfg, label, started) {
         actions: 0,
         skips: 0,
     };
-    function markFail() {
+    async function markFail() {
         meta.failed = true;
         meta.errors += 1;
     }
 
     let id;
     try {
-        id = ensureIdentity(cfg, dev, 0);
+        id = await ensureIdentity(cfg, dev, 0);
         lines.push('[' + label + '] 身份: uid=' + mask(id.uid, 6, 4)
             + (id.nick ? (' nick=' + id.nick) : ''));
         progress(label, '身份校验通过');
     } catch (e) {
-        markFail();
+        await markFail();
         lines.push('[' + label + '] 身份校验失败: ' + (e && e.message ? e.message : e));
         lines.push('[' + label + '] 本轮不执行任何写操作');
         /** @type {any} */ (lines).meta = meta;
         return lines;
     }
 
-    const st = queryState(dev, cfg);
+    const st = await queryState(dev, cfg);
     meta.before = st.bean;
     meta.total = Object.keys(st.tasks).length;
     lines.push('[' + label + '] 期初: 音符=' + st.bean + ' 任务数=' + meta.total);
     progress(label, '期初 音符=' + st.bean + ' 任务数=' + meta.total);
 
-    const login = callApi(dev, cfg, 'GET', '/act-task/login-access');
+    const login = await callApi(dev, cfg, 'GET', '/act-task/login-access');
     const loginCode = apiCode(login.data);
     if (loginCode !== '000000') {
-        markFail();
+        await markFail();
         lines.push('[' + label + '] login-access: FAIL ' + loginCode + ' ' + apiInfo(login.data));
     } else {
         lines.push('[' + label + '] login-access: OK');
@@ -2319,22 +2320,22 @@ async function runDevice(dev, cfg, label, started) {
 
 // 需 mgSign 的写操作在首次 await 前完成，避免执行边界中断签名。
     progress(label, '听歌补报/领奖: 检查中');
-    const top = topupSongtime(dev, cfg, label);
-    if (!top.ok) markFail();
+    const top = await topupSongtime(dev, cfg, label);
+    if (!top.ok) await markFail();
     for (let i = 0; i < top.lines.length; i += 1) lines.push(top.lines[i]);
 
     progress(label, '签到: 检查中');
-    const sg = signTask(dev, cfg, label);
+    const sg = await signTask(dev, cfg, label);
     for (let j = 0; j < sg.lines.length; j += 1) { lines.push(sg.lines[j]); info(sg.lines[j]); }
-    if (!sg.ok) markFail();
+    if (!sg.ok) await markFail();
     else if (sg.action) { meta.actions += 1; meta.signed += 1; }
     else if (sg.skipped) meta.skips += 1;
 
     progress(label, '评论: 检查任务');
-    const cmt = commentTask(dev, cfg, label);
+    const cmt = await commentTask(dev, cfg, label);
     for (let i = 0; i < cmt.length; i += 1) {
         lines.push(cmt[i]);
-        if (cmt[i].indexOf('FAIL') >= 0) markFail();
+        if (cmt[i].indexOf('FAIL') >= 0) await markFail();
     }
 
     await taskPause(cfg, started);
@@ -2361,7 +2362,7 @@ async function runDevice(dev, cfg, label, started) {
         await taskPause(cfg, started);
         meta.actions += 1;
         progress(label, name + ': 上报中');
-        const r = callApi(dev, cfg, 'POST', '/act-task/task-report', { taskId: tid });
+        const r = await callApi(dev, cfg, 'POST', '/act-task/task-report', { taskId: tid });
         const code = apiCode(r.data);
         const extra = (r.data.data && r.data.data.drawNum !== undefined)
             ? ' drawNum=' + r.data.data.drawNum : '';
@@ -2369,13 +2370,13 @@ async function runDevice(dev, cfg, label, started) {
             lines.push('[' + label + '] ' + name + ': OK' + extra);
             progress(label, name + ': OK' + extra);
         } else {
-            markFail();
+            await markFail();
             lines.push('[' + label + '] ' + name + ': FAIL ' + code + ' ' + apiInfo(r.data) + extra);
             progress(label, name + ': FAIL ' + code);
         }
     }
 
-    const rec = receiveSongRewards(dev, cfg, label);
+    const rec = await receiveSongRewards(dev, cfg, label);
     meta.claimed += rec.gained;
     if (rec.failed > 0) {
         meta.failed = true;
@@ -2385,9 +2386,9 @@ async function runDevice(dev, cfg, label, started) {
 
     let st2;
     try {
-        st2 = queryState(dev, cfg);
+        st2 = await queryState(dev, cfg);
     } catch (e) {
-        markFail();
+        await markFail();
         lines.push('[' + label + '] 期末查询失败: ' + (e && e.message ? e.message : e));
         /** @type {any} */ (lines).meta = meta;
         return lines;
@@ -2428,7 +2429,7 @@ async function runDaily() {
 // daily 同步云盘新增账号；已有身份不发请求，云盘不可读仅告警，不使任务失败。
     let linkLines = [];
     try {
-        const linked = syncFromMcloud();
+        const linked = await syncFromMcloud();
         linkLines = linked.lines || [];
         for (let i = 0; i < linkLines.length; i += 1) info(linkLines[i]);
     } catch (e) {
@@ -2499,7 +2500,7 @@ async function runDaily() {
     return { ok: true, lines: lines, summary: short };
 }
 
-function statusAll(uid) {
+async function statusAll(uid) {
     const cfg = loadConfig();
     const targets = pickDevices(cfg, uid);
     if (uid && !targets.length) throw new Error('没有匹配 uid 的账号');
@@ -2509,19 +2510,19 @@ function statusAll(uid) {
         const dev = targets[i];
         const label = deviceLabel(dev, i);
         try {
-            const id = ensureIdentity(cfg, dev, i);
+            const id = await ensureIdentity(cfg, dev, i);
             lines.push('[' + label + '] 身份: uid=' + mask(id.uid, 6, 4)
                 + (id.nick ? (' nick=' + id.nick) : ''));
-            const st = queryState(dev, cfg);
+            const st = await queryState(dev, cfg);
             lines.push('[' + label + '] 音符=' + st.bean + ' ce=' + mask(devCe(dev), 8, 4));
             try {
                 let nu = null;
-                try { nu = queryNewUserSignState(dev, cfg); } catch (e) { nu = null; }
+                try { nu = await queryNewUserSignState(dev, cfg); } catch (e) { nu = null; }
                 if (nu && Array.isArray(nu.days) && nu.isSign !== undefined) {
                     lines.push('  签到: 新人签到' + (nu.isSign ? '今日已领' : '今日未领')
                         + '（第' + Number(nu.currentDay || 0) + '天）');
                 } else {
-                    const sg = querySignState(dev, cfg);
+                    const sg = await querySignState(dev, cfg);
                     lines.push('  签到: ' + (sg.isSign ? '今日已签' : '今日未签')
                         + '（第' + Number(sg.signNum || 0) + '天）');
                 }
@@ -2550,7 +2551,7 @@ function pickDevices(cfg, uid) {
     });
 }
 
-function signAll(uid) {
+async function signAll(uid) {
     const cfg = loadConfig();
     if (!cfg.devices.length) throw new Error('未配置 devices');
     const devices = pickDevices(cfg, uid);
@@ -2562,7 +2563,7 @@ function signAll(uid) {
         const dev = devices[i];
         const label = deviceLabel(dev, i);
         try {
-            const r = withRelinkSync(cfg, dev, i, function () { return signTask(dev, cfg, label); });
+            const r = withRelinkSync(cfg, dev, i, async function () { return await signTask(dev, cfg, label); });
             for (let j = 0; j < r.lines.length; j += 1) lines.push(r.lines[j]);
             if (!r.ok) failCount += 1;
             if (r.action) signed += 1;
@@ -2576,7 +2577,7 @@ function signAll(uid) {
     return { ok: failCount === 0, lines: lines };
 }
 
-function commentAll(uid) {
+async function commentAll(uid) {
     const cfg = loadConfig();
     if (!cfg.devices.length) throw new Error('未配置 devices');
     if (!cfg.comment.enabled) throw new Error('comment.enabled=false；在管理设置里开启评论');
@@ -2588,7 +2589,7 @@ function commentAll(uid) {
         const dev = devices[i];
         const label = deviceLabel(dev, i);
         try {
-            const part = commentTask(dev, cfg, label);
+            const part = await commentTask(dev, cfg, label);
             for (let j = 0; j < part.length; j += 1) lines.push(part[j]);
             for (let j = 0; j < part.length; j += 1) {
                 if (part[j].indexOf('FAIL') >= 0 || part[j].indexOf('WARN') >= 0) failCount += 1;
@@ -2603,7 +2604,7 @@ function commentAll(uid) {
     return { ok: failCount === 0, lines: lines };
 }
 
-function reportAll(ms) {
+async function reportAll(ms) {
     const started = Date.now();
     const cfg = loadConfig();
     if (!cfg.devices.length) throw new Error('未配置 devices');
@@ -2613,12 +2614,12 @@ function reportAll(ms) {
         const dev = cfg.devices[i];
         const label = deviceLabel(dev, i);
         try {
-            const r = reportDuration(dev, ms, cfg);
+            const r = await reportDuration(dev, ms, cfg);
             const code = reportCode(r.body);
             lines.push('[' + label + '] song-duration +' + ms + 'ms: HTTP ' + r.status
                 + ' ' + r.body.slice(0, 120));
             if (code !== '000000' && r.body.indexOf('000000') < 0) failCount += 1;
-            const rec = receiveSongRewards(dev, cfg, label);
+            const rec = await receiveSongRewards(dev, cfg, label);
             if (rec.failed > 0) failCount += rec.failed;
             for (let j = 0; j < rec.lines.length; j += 1) lines.push(rec.lines[j]);
             lines.push('[' + label + '] 补报结果: 领取 +' + rec.gained
@@ -2769,7 +2770,7 @@ function route(fn) {
     };
 }
 
-function parseBody(req) {
+async function parseBody(req) {
     if (!req || req.body === undefined || req.body === null || req.body === '') return {};
     if (typeof req.body === 'object') return req.body;
     try {
@@ -2824,8 +2825,8 @@ const WEB_ROUTES = {
         if (error) out.error = error;
         return json(200, out);
     },
-    'POST api/config': function (req) {
-        const body = parseBody(req);
+    'POST api/config': async function (req) {
+        const body = await parseBody(req);
         const input = body && body.config ? body.config : body;
 // 整份替换接口要求显式 devices；漏传会被解释为删除全部账号。
         if (!input || typeof input !== 'object' || !Object.prototype.hasOwnProperty.call(input, 'devices')) {
@@ -2840,63 +2841,63 @@ const WEB_ROUTES = {
             saved_at: Date.now(),
         });
     },
-    'POST api/login/send': function (req) {
-        const body = parseBody(req);
-        return json(200, sendLoginCode(body.msisdn));
+    'POST api/login/send': async function (req) {
+        const body = await parseBody(req);
+        return json(200, await sendLoginCode(body.msisdn));
     },
-    'POST api/login/verify': function (req) {
-        const body = parseBody(req);
-        return json(200, loginWithCode(body.msisdn, body.code));
+    'POST api/login/verify': async function (req) {
+        const body = await parseBody(req);
+        return json(200, await loginWithCode(body.msisdn, body.code));
     },
 // 手贴云盘 auth 仅作云盘不可用或联动禁用时的手动路径；主路径为 api/link/sync。
-    'POST api/cloud-auth': function (req) {
-        const body = parseBody(req);
-        return json(200, importMcloudAuth(body.auth, body.label));
+    'POST api/cloud-auth': async function (req) {
+        const body = await parseBody(req);
+        return json(200, await importMcloudAuth(body.auth, body.label));
     },
     'GET api/link': function () {
         return json(200, linkReport());
     },
     // 禁用/启用只修改 link_disabled，不修改 devices。
-    'POST api/link': function (req) {
-        const body = parseBody(req);
+    'POST api/link': async function (req) {
+        const body = await parseBody(req);
         const id = String((body && body.id) || '').trim();
         if (!id) throw new Error('要给云盘账号的 id');
         const disabled = body && body.disabled !== undefined ? !!body.disabled : true;
         return json(200, setLinkDisabled(id, disabled));
     },
     // 同步幂等；禁用账号跳过，重复同步不新建。
-    'POST api/link/sync': function () {
-        return json(200, syncFromMcloud());
+    'POST api/link/sync': async function () {
+        return json(200, await syncFromMcloud());
     },
 // 删除联动账号默认同时禁用联动，防止后续同步重建。
-    'POST api/remove': function (req) {
-        const body = parseBody(req);
+    'POST api/remove': async function (req) {
+        const body = await parseBody(req);
         return json(200, removeDevice(body));
     },
-    'GET api/status': function () {
-        return json(200, statusAll());
+    'GET api/status': async function () {
+        return json(200, await statusAll());
     },
-    'POST api/status': function (req) {
-        const body = parseBody(req);
-        return json(200, statusAll(body.uid || body.label || ''));
+    'POST api/status': async function (req) {
+        const body = await parseBody(req);
+        return json(200, await statusAll(body.uid || body.label || ''));
     },
 // 兼容 /run 仍受 WebUI 30 秒预算限制；界面 daily 必须走面板 120 秒任务接口。
     'POST api/run': async function () {
         return json(200, await runDaily());
     },
-    'POST api/sign': function (req) {
-        const body = parseBody(req);
-        return json(200, signAll(body.uid));
+    'POST api/sign': async function (req) {
+        const body = await parseBody(req);
+        return json(200, await signAll(body.uid));
     },
-    'POST api/comment': function (req) {
-        const body = parseBody(req);
-        return json(200, commentAll(body.uid));
+    'POST api/comment': async function (req) {
+        const body = await parseBody(req);
+        return json(200, await commentAll(body.uid));
     },
-    'POST api/report': function (req) {
-        const body = parseBody(req);
+    'POST api/report': async function (req) {
+        const body = await parseBody(req);
         const cfg = loadConfig();
         const ms = clampInt(body.ms, 1000, 6 * 3600 * 1000, cfg.report_ms);
-        return json(200, reportAll(ms));
+        return json(200, await reportAll(ms));
     },
     'GET api/selftest': function () {
         return json(200, selftest());
@@ -2915,8 +2916,8 @@ await host.register_web(async function (evt) {
 // register_cron 只接受 params/lead_ms；cron 为含秒的 6 段表达式。
 await host.register_cron('daily', '0 5 0,12,22 * * *', 120000);
 // register_cron 不绑定函数；必须注册同名 handler，否则调度器派发失败。
-await host.register_handler('daily', function () {
-    return runDaily();
+await host.register_handler('daily', async function () {
+    return await runDaily();
 });
 // 不写任务摘要，任务表仅保留名称、计划、预算与状态。
 // 加载期不得 await set_job_summary：此时任务尚未入调度器，会抛错并阻断加载；如需摘要应在首次运行时写。

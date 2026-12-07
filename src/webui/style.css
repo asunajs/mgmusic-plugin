@@ -51,6 +51,12 @@
   display: none;
 }
 
+/* 标题藏了之后 .top 只剩一个子元素：space-between 会把它推到最左，
+   于是状态/版本/刷新跑到左上、右边空着（2026-12-07 用户截图）。改成靠右对齐。 */
+[data-embed='1'] .top {
+  justify-content: flex-end;
+}
+
 .row {
   display: flex;
   flex-wrap: wrap;

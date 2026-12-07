@@ -23,14 +23,14 @@ const HOST = {
   warn: async (m) => logs.push('W ' + m),
   error: async (m) => logs.push('E ' + m),
   debug: async () => {},
-  sqlite_query_sync: (sql, p) => {
+  sqlite_query: async (sql, p) => {
     if (/FROM state WHERE key/i.test(sql)) {
       const k = p[0];
       return state.has(k) ? { rows: [{ value: state.get(k) }] } : { rows: [] };
     }
     return { rows: [] };
   },
-  sqlite_exec_sync: (sql, p) => {
+  sqlite_exec: async (sql, p) => {
     if (/^s*INSERT INTO state/i.test(sql)) { state.set(p[0], p[1]); return {}; }
     if (/^s*DELETE FROM state/i.test(sql)) { state.delete(p[0]); return {}; }
     return {};
