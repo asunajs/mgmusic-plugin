@@ -53,10 +53,11 @@ for (const f of files) {
 }
 if (!files.some((f) => f.name === `${NAME}.js`)) die(`${NAME}.js 不在包根目录（0.4 要求平铺）`);
 
-// 发布前验证产物使用 panel:host 契约。
+// 发布前验证产物用的是 0.10 的 host 契约（`./panel-host.mjs`）：
+// 0.9 的 `panel:host` 是内置 llrt 的 native module，node 侧靠解析钩子，0.10 已经没有那条路了。
 const js = readFileSync(join(DIST, `${NAME}.js`), 'utf8');
-if (!js.includes("from 'panel:host'") && !js.includes('from "panel:host"')) {
-  die(`${NAME}.js 里没有 panel:host —— 这是 0.3 契约的产物，不能发 0.4 包`);
+if (!js.includes("from './panel-host.mjs'")) {
+  die(`${NAME}.js 里没有 panel:host —— 这是旧契约的产物 —— 0.10 起插件必须 import './panel-host.mjs'，重跑 build:panelllrt`);
 }
 
 const entries = files.map((f) => ({ name: f.name, data: readFileSync(f.path) }));

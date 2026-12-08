@@ -16,7 +16,7 @@ import host from './panel-host.mjs';
 import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-const VERSION = '0.8.1';
+const VERSION = '0.9.0';
 const PLUGIN = 'mgmusic';
 const API = '/plugins/mgmusic/api';
 const RUN_BUDGET_MS = 100000; // cron 预算 120 秒，内部预留 20 秒收尾。
