@@ -73,7 +73,7 @@ function makeRig() {
   mkdirSync(dataDir, { recursive: true });
   writeFileSync(join(base, 'fake-host.mjs'), FAKE_HOST);
   const src = readFileSync(SRC, 'utf8');
-  const needle = "import host from 'panel:host';";
+  const needle = "import host from './panel-host.mjs';";
   assert.ok(src.includes(needle), '插件里找不到 panel:host 的 import');
   const repl = "import host from './fake-host.mjs';";
   const patched = src.replace(needle, repl);

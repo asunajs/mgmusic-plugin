@@ -1,9 +1,9 @@
 {
   "name": "mgmusic-plugin",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "private": true,
   "type": "module",
-  "description": "咪咕音乐金币中心 JS 插件（QuickJS / Node）",
+  "description": "\u54aa\u5495\u97f3\u4e50\u91d1\u5e01\u4e2d\u5fc3 JS \u63d2\u4ef6\uff08QuickJS / Node\uff09",
   "scripts": {
     "check": "node scripts/check-phone-leak.mjs --commits && npm run check:types && npm run typecheck && npm run check:release && npm test",
     "check:link": "node scripts/check-link.mjs",

@@ -16,7 +16,7 @@ import host from './panel-host.mjs';
 import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-const VERSION = '0.9.0';
+const VERSION = '0.9.1';
 const PLUGIN = 'mgmusic';
 const API = '/plugins/mgmusic/api';
 const RUN_BUDGET_MS = 100000; // cron 预算 120 秒，内部预留 20 秒收尾。
@@ -1779,28 +1779,25 @@ function certOf(cfg) {
 
 
 async function fetchRaw(method, url, headers, body, cfg) {
-    const opts = {
-        method: method,
-        headers: headers,
-        timeout_ms: cfg.timeout_ms,
-    };
-    if (body !== undefined) opts.body = body;
-    if (cfg.tls === 'native') opts.tls = 'native';
+    // 0.10 起网络不在 host API 里：直接用 node 的原生 fetch。
+    // 以前传给面板的 tls:'native' 不再存在 —— node 自带 OpenSSL，能谈 rustls 谈不了的 CBC。
+    const init = { method: method, headers: headers };
+    if (body !== undefined) init.body = body;
+    const tmo = Number(cfg && cfg.timeout_ms) || 15000;
+    init.signal = AbortSignal.timeout(tmo);
     let res;
     try {
-        res = await host.fetch(url, opts);
+        res = await fetch(url, init);
     } catch (e) {
         throw new Error('请求失败: ' + (e && e.message ? e.message : e));
     }
-    if (res && res.error) throw new Error('请求失败: ' + res.error);
-    if (!res || typeof res.body !== 'string') {
-        throw new Error('响应形状异常: ' + JSON.stringify(res).slice(0, 200));
-    }
-    const enc = res.headers && (res.headers['content-encoding'] || res.headers['Content-Encoding']);
+    const out = { status: res.status, body: await res.text(), headers: {} };
+    res.headers.forEach((v, k) => { out.headers[k] = v; });
+    const enc = out.headers['content-encoding'] || out.headers['Content-Encoding'];
     if (enc && String(enc).toLowerCase().indexOf('gzip') >= 0) {
         throw new Error('响应是 gzip（插件未内置解压）；请把 accept-encoding 设为 identity');
     }
-    return res;
+    return out;
 }
 
 function h5Headers(dev, ce) {
